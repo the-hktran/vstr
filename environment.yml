@@ -1,0 +1,17 @@
+name: vstr
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - numpy<2.0
+  - scipy
+  - setuptools<74
+  - meson
+  - ninja
+  - cmake>=3.20
+  - gxx_linux-64>=12
+  - gfortran_linux-64>=12
+  - armadillo
+  - openblas
+  - pybind11
+  - pip
