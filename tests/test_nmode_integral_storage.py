@@ -1,3 +1,4 @@
+import itertools
 import importlib.util
 import pathlib
 import sys
@@ -10,7 +11,7 @@ import numpy as np
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-MOL_PATH = REPO_ROOT / "nmode" / "mol.py"
+MOL_PATH = REPO_ROOT / "vstr" / "nmode" / "mol.py"
 
 
 def load_mol_module():
@@ -90,21 +91,41 @@ def load_mol_module():
     return module
 
 
-def hermitian_tensor(order, ngridpts, seed):
-    nstates = ngridpts ** order
+def per_mode_sym_tensor(order, ngridpts, seed):
+    rng = np.random.RandomState(seed)
+    coeff = rng.randn(order, ngridpts, ngridpts)
+    vgrid = rng.randn(*([ngridpts] * order))
+    if order == 1:
+        return np.einsum("gp,g,gr->pr", coeff[0], vgrid, coeff[0])
+    if order == 2:
+        return np.einsum("gp,hq,gh,gr,hs->pqrs", coeff[0], coeff[1], vgrid, coeff[0], coeff[1])
+    if order == 3:
+        return np.einsum(
+            "gp,hq,fr,ghf,gs,ht,fu->pqrstu",
+            coeff[0], coeff[1], coeff[2], vgrid, coeff[0], coeff[1], coeff[2],
+        )
+    if order == 4:
+        return np.einsum(
+            "gp,hq,fr,es,ghfe,gt,hu,fv,ew->pqrstuvw",
+            coeff[0], coeff[1], coeff[2], coeff[3], vgrid,
+            coeff[0], coeff[1], coeff[2], coeff[3],
+        )
+    raise ValueError(order)
+
+
+def pack_legacy_hermitian(tensor):
+    order = tensor.ndim // 2
+    nstates = tensor.shape[0] ** order
+    matrix = np.reshape(np.asarray(tensor), (nstates, nstates))
     upper = np.triu_indices(nstates)
-    matrix = np.zeros((nstates, nstates), dtype=float)
-    values = np.arange(upper[0].size, dtype=float) + seed
-    matrix[upper] = values
-    matrix[(upper[1], upper[0])] = values
-    return matrix.reshape((ngridpts,) * (2 * order))
+    return np.ascontiguousarray(matrix[upper])
 
 
 class DummyNM:
     def __init__(self):
         self.x0 = np.zeros(3)
         self.V0 = 0.0
-        self.mu0 = 0.0
+        self.mu0 = np.zeros(3)
         self.nm_coeff = np.eye(3)
 
 
@@ -122,126 +143,208 @@ class TestCompactNModeIntegralStorage(unittest.TestCase):
         mol.IntsFile = str(self.ints_file)
         mol.Order = 3
         mol.OrderPlus = None
-        mol.Nm = 3
-        mol.ngridpts = 2
+        mol.Nm = 4
+        mol.ngridpts = 3
         mol.use_onemode_states = True
         mol.doTCIResidual = False
         mol.nm = DummyNM()
-        mol.Frequencies = np.array([1.0, 2.0, 3.0])
-        mol.onemode_coeff = [np.eye(2) for _ in range(mol.Nm)]
-        mol.onemode_eig = [np.array([0.0, 1.0]) for _ in range(mol.Nm)]
-        mol.ints = [np.empty(0, dtype=object) for _ in range(5)]
-        mol.ints[0] = np.stack([hermitian_tensor(1, mol.ngridpts, 10 + i) for i in range(mol.Nm)])
-        mol.ints[1] = np.empty((mol.Nm, mol.Nm), dtype=object)
-        mol.ints[2] = np.empty((mol.Nm, mol.Nm, mol.Nm), dtype=object)
-        for i in range(mol.Nm):
-            for j in range(i, mol.Nm):
-                mol.ints[1][i, j] = hermitian_tensor(2, mol.ngridpts, 100 + 10 * i + j)
-        for i in range(mol.Nm):
-            for j in range(i, mol.Nm):
-                for k in range(j, mol.Nm):
-                    mol.ints[2][i, j, k] = hermitian_tensor(3, mol.ngridpts, 1000 + 100 * i + 10 * j + k)
-        mol.dip_ints = [np.asarray([[]] * 3), np.asarray([[[[[[[]]]]]]] * 3), np.asarray([[[[[[[[[[]]]]]]]]]] * 3), np.asarray([[[[[[[[[[[[[]]]]]]]]]]]]] * 3), np.asarray([[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]] * 3)]
-        mol.dip_ints[0] = np.empty((3, mol.Nm), dtype=object)
-        mol.dip_ints[1] = np.empty((3, mol.Nm, mol.Nm), dtype=object)
-        mol.dip_ints[2] = np.empty((3, mol.Nm, mol.Nm, mol.Nm), dtype=object)
-        for x in range(3):
-            for i in range(mol.Nm):
-                mol.dip_ints[0][x, i] = hermitian_tensor(1, mol.ngridpts, 2000 + 100 * x + i)
-            for i in range(mol.Nm):
-                for j in range(i, mol.Nm):
-                    mol.dip_ints[1][x, i, j] = hermitian_tensor(2, mol.ngridpts, 3000 + 100 * x + 10 * i + j)
-            for i in range(mol.Nm):
-                for j in range(i, mol.Nm):
-                    for k in range(j, mol.Nm):
-                        mol.dip_ints[2][x, i, j, k] = hermitian_tensor(3, mol.ngridpts, 4000 + 100 * x + 100 * i + 10 * j + k)
+        mol.Frequencies = np.array([1.0, 2.0, 3.0, 4.0])
+        mol.onemode_coeff = [np.eye(mol.ngridpts) for _ in range(mol.Nm)]
+        mol.onemode_eig = [np.arange(mol.ngridpts, dtype=float) for _ in range(mol.Nm)]
+
+        mol.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
+        self.raw_ints = {}
+        for order in range(1, mol.Order + 1):
+            combos = list(itertools.combinations(range(mol.Nm), order))
+            packed = np.empty((len(combos), self.mod._nmode_packed_size(order, mol.ngridpts)), dtype=float)
+            for idx, modes in enumerate(combos):
+                tensor = per_mode_sym_tensor(order, mol.ngridpts, 100 * order + idx)
+                self.raw_ints[(order, modes)] = tensor
+                packed[self.mod._nmode_mode_index(modes)] = self.mod._pack_nmode_integral(tensor)
+            mol.ints[order - 1] = packed
+
+        mol.dip_ints = [np.zeros((3, 0), dtype=float) for _ in range(5)]
+        self.raw_dips = {}
+        for order in range(1, mol.Order + 1):
+            combos = list(itertools.combinations(range(mol.Nm), order))
+            packed = np.empty((3, len(combos), self.mod._nmode_packed_size(order, mol.ngridpts)), dtype=float)
+            for x in range(3):
+                for idx, modes in enumerate(combos):
+                    tensor = per_mode_sym_tensor(order, mol.ngridpts, 1000 + 200 * order + 20 * x + idx)
+                    self.raw_dips[(order, x, modes)] = tensor
+                    packed[x, self.mod._nmode_mode_index(modes)] = self.mod._pack_nmode_integral(tensor)
+            mol.dip_ints[order - 1] = packed
         return mol
 
-    def test_save_and_read_use_compact_canonical_storage(self):
+    def test_mode_index_bijection_strict_combinations(self):
+        for nmodes in (4, 6):
+            for order in range(1, min(nmodes, 5) + 1):
+                combos = list(itertools.combinations(range(nmodes), order))
+                indices = [self.mod._nmode_mode_index(c) for c in combos]
+                self.assertEqual(sorted(indices), list(range(len(combos))))
+        with self.assertRaises(ValueError):
+            self.mod._nmode_mode_index((1, 1))
+        with self.assertRaises(ValueError):
+            self.mod._nmode_mode_index((2, 1))
+
+    def test_per_mode_sym_pack_unpack_and_element_lookup(self):
+        for order in (1, 2, 3, 4):
+            ngridpts = 3 if order <= 3 else 2
+            tensor = per_mode_sym_tensor(order, ngridpts, 42 + order)
+            packed = self.mod._pack_nmode_integral(tensor)
+            expected_size = (ngridpts * (ngridpts + 1) // 2) ** order
+            self.assertEqual(packed.shape, (expected_size,))
+            unpacked = self.mod._unpack_nmode_integral(packed, order, ngridpts)
+            np.testing.assert_allclose(unpacked, tensor, atol=1e-13)
+
+            arr = packed.reshape(1, -1)
+            modes = tuple(range(order))
+            for bra in itertools.product(range(ngridpts), repeat=order):
+                for ket in itertools.product(range(ngridpts), repeat=order):
+                    val = self.mod._get_nmode_element_from_packed(arr, order, modes, bra, ket, ngridpts)
+                    self.assertAlmostEqual(val, tensor[bra + ket], places=12)
+
+    def test_save_and_read_use_compact_per_mode_sym_storage(self):
         mol = self.make_molecule()
         mol.SaveIntegrals()
 
         with h5py.File(self.ints_file, "r") as handle:
-            self.assertEqual(handle["ints"].attrs["storage"], "canonical_hermitian_packed")
-            self.assertEqual(sorted(handle["ints/2"].keys()), ["1_1", "1_2", "1_3", "2_2", "2_3", "3_3"])
-            self.assertEqual(sorted(handle["ints/3"].keys()), ["1_1_1", "1_1_2", "1_1_3", "1_2_2", "1_2_3", "1_3_3", "2_2_2", "2_2_3", "2_3_3", "3_3_3"])
-            self.assertEqual(handle["ints/2/1_3"].ndim, 1)
-            self.assertEqual(handle["ints/2/1_3"].shape[0], self.mod._nmode_packed_size(2, mol.ngridpts))
+            self.assertEqual(handle["ints"].attrs["storage"], "canonical_per_mode_sym_packed")
+            self.assertEqual(sorted(handle["ints/1"].keys()), ["1", "2", "3", "4"])
+            self.assertEqual(sorted(handle["ints/2"].keys()), ["1_2", "1_3", "1_4", "2_3", "2_4", "3_4"])
+            self.assertEqual(sorted(handle["ints/3"].keys()), ["1_2_3", "1_2_4", "1_3_4", "2_3_4"])
+            self.assertEqual(handle["ints/1/1"].shape, (6,))
+            self.assertEqual(handle["ints/2/1_3"].shape, (36,))
+            self.assertEqual(handle["ints/3/1_2_4"].shape, (216,))
 
         read_mol = self.make_molecule()
-        read_mol.ints = [np.asarray([]) for _ in range(5)]
+        read_mol.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
         read_mol.ReadIntegralsAsArrays()
 
-        two_mode_idx = self.mod._nmode_mode_index((0, 2))
-        three_mode_idx = self.mod._nmode_mode_index((0, 1, 2))
-        np.testing.assert_allclose(
-            read_mol.ints[1][two_mode_idx],
-            self.mod._pack_nmode_integral(mol.ints[1][0, 2]),
+        np.testing.assert_allclose(read_mol.get_integral_tensor(2, (2, 0)), self.raw_ints[(2, (0, 2))].transpose(1, 0, 3, 2))
+        np.testing.assert_allclose(read_mol.get_integral_tensor(3, (3, 0, 1)), self.raw_ints[(3, (0, 1, 3))].transpose(2, 0, 1, 5, 3, 4))
+        self.assertAlmostEqual(
+            read_mol.get_integral_element(3, (3, 0, 1), (2, 1, 0), (0, 2, 1)),
+            self.raw_ints[(3, (0, 1, 3))][1, 0, 2, 2, 1, 0],
+            places=12,
         )
-        np.testing.assert_allclose(
-            read_mol.ints[2][three_mode_idx],
-            self.mod._pack_nmode_integral(mol.ints[2][0, 1, 2]),
-        )
+        np.testing.assert_allclose(read_mol.get_integral_tensor(2, (1, 1)), np.zeros((3, 3, 3, 3)))
 
     def test_read_integrals_restores_permuted_dense_tensors(self):
         mol = self.make_molecule()
         mol.SaveIntegrals()
 
         read_mol = self.make_molecule()
-        read_mol.ints = [np.asarray([]) for _ in range(5)]
+        read_mol.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
         read_mol.ReadIntegrals()
 
-        expected_two_mode = np.transpose(mol.ints[1][0, 2], (1, 0, 3, 2))
-        expected_three_mode = np.transpose(mol.ints[2][0, 1, 2], (2, 0, 1, 5, 3, 4))
+        expected_two_mode = np.transpose(self.raw_ints[(2, (0, 2))], (1, 0, 3, 2))
+        expected_three_mode = np.transpose(self.raw_ints[(3, (0, 1, 3))], (2, 0, 1, 5, 3, 4))
         np.testing.assert_allclose(read_mol.ints[1][2, 0], expected_two_mode)
-        np.testing.assert_allclose(read_mol.ints[2][2, 0, 1], expected_three_mode)
+        np.testing.assert_allclose(read_mol.ints[2][3, 0, 1], expected_three_mode)
+        np.testing.assert_allclose(read_mol.ints[1][1, 1], np.zeros((3, 3, 3, 3)))
 
-    def test_get_ints_uses_canonical_pairs_for_two_mode_storage(self):
+    def test_read_legacy_hermitian_and_dense_formats(self):
+        mol = self.make_molecule()
+        with h5py.File(self.ints_file, "w") as handle:
+            g = handle.create_group("ints")
+            g1 = g.create_group("1")
+            g2 = g.create_group("2")
+            g3 = g.create_group("3")
+            for i in range(mol.Nm):
+                g1.create_dataset(str(i + 1), data=self.raw_ints[(1, (i,))])
+            for i in range(mol.Nm):
+                for j in range(i, mol.Nm):
+                    data = self.raw_ints.get((2, (i, j)), np.zeros((mol.ngridpts,) * 4))
+                    g2.create_dataset(f"{i + 1}_{j + 1}", data=pack_legacy_hermitian(data))
+            for i in range(mol.Nm):
+                for j in range(i, mol.Nm):
+                    for k in range(j, mol.Nm):
+                        data = self.raw_ints.get((3, (i, j, k)), np.zeros((mol.ngridpts,) * 6))
+                        g3.create_dataset(f"{i + 1}_{j + 1}_{k + 1}", data=pack_legacy_hermitian(data))
+            ec = handle.create_group("onemode_coeff")
+            ee = handle.create_group("onemode_eig")
+            for i in range(mol.Nm):
+                ec.create_dataset(str(i + 1), data=mol.onemode_coeff[i])
+                ee.create_dataset(str(i + 1), data=mol.onemode_eig[i])
+
+        read_mol = self.make_molecule()
+        read_mol.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
+        read_mol.ReadIntegralsAsArrays()
+        for order in (1, 2, 3):
+            np.testing.assert_allclose(read_mol.ints[order - 1], mol.ints[order - 1], atol=1e-13)
+
+    def test_get_ints_uses_strict_canonical_tuples_and_packs_output(self):
         nm = types.SimpleNamespace(
-            nmodes=3,
-            freqs=np.ones(3),
+            nmodes=4,
+            freqs=np.ones(4),
             mol=types.SimpleNamespace(doSaveIntsOTF=False),
         )
         nmode = self.mod.NModePotential(nm)
 
-        call_count = {"value": 0}
+        calls = {"2": 0, "3": 0}
 
         def potential_2mode(i, j, qi, qj):
-            call_count["value"] += 1
-            return np.full((1, 1), i + j + qi + qj)
+            calls["2"] += 1
+            return i + 2 * j + qi + qj
+
+        def potential_3mode(i, j, k, qi, qj, qk):
+            calls["3"] += 1
+            return i + 2 * j + 3 * k + qi + qj + qk
 
         nmode.nm.potential_2mode = potential_2mode
-        nmode.get_heg = lambda ngridpts, optimized=False, ngridpts0=None: ([np.array([0.0])] * 3, [np.array([[1.0]])] * 3)
+        nmode.nm.potential_3mode = potential_3mode
+        nmode.get_heg = lambda ngridpts, optimized=False, ngridpts0=None: (
+            [np.array([0.0, 0.5])] * 4,
+            [np.eye(2)] * 4,
+        )
 
-        ints = nmode.get_ints(2, ngridpts=1, onemode_coeff=[np.array([[1.0]]) for _ in range(3)])
+        coeff = [np.eye(2) for _ in range(4)]
+        ints2 = nmode.get_ints(2, ngridpts=2, onemode_coeff=coeff)
+        ints3 = nmode.get_ints(3, ngridpts=2, onemode_coeff=coeff)
 
-        self.assertEqual(call_count["value"], 6)
-        np.testing.assert_allclose(ints[1, 0], ints[0, 1].transpose(1, 0, 3, 2))
-        np.testing.assert_allclose(ints[2, 1], ints[1, 2].transpose(1, 0, 3, 2))
+        self.assertEqual(calls["2"], 6 * 4)
+        self.assertEqual(calls["3"], 4 * 8)
+        self.assertEqual(ints2.shape, (6, self.mod._nmode_packed_size(2, 2)))
+        self.assertEqual(ints3.shape, (4, self.mod._nmode_packed_size(3, 2)))
+        t2_01 = self.mod._get_nmode_tensor_from_packed(ints2, 2, (0, 1), 2)
+        t2_10 = self.mod._get_nmode_tensor_from_packed(ints2, 2, (1, 0), 2)
+        np.testing.assert_allclose(t2_10, t2_01.transpose(1, 0, 3, 2))
 
-    def test_save_dipoles_uses_compact_canonical_storage(self):
+    def test_save_and_read_dipoles_use_compact_per_mode_sym_storage(self):
         mol = self.make_molecule()
         mol.SaveDipoles()
 
         with h5py.File(self.ints_file, "r") as handle:
-            self.assertEqual(handle["dip_ints"].attrs["storage"], "canonical_hermitian_packed")
-            self.assertEqual(sorted(handle["dip_ints/2/x"].keys()), ["1_1", "1_2", "1_3", "2_2", "2_3", "3_3"])
-            self.assertEqual(sorted(handle["dip_ints/3/z"].keys()), ["1_1_1", "1_1_2", "1_1_3", "1_2_2", "1_2_3", "1_3_3", "2_2_2", "2_2_3", "2_3_3", "3_3_3"])
-            self.assertEqual(handle["dip_ints/2/y/1_3"].ndim, 1)
-            self.assertEqual(handle["dip_ints/2/y/1_3"].shape[0], self.mod._nmode_packed_size(2, mol.ngridpts))
-
-    def test_read_dipoles_restores_permuted_dense_tensors(self):
-        mol = self.make_molecule()
-        mol.SaveDipoles()
+            self.assertEqual(handle["dip_ints"].attrs["storage"], "canonical_per_mode_sym_packed")
+            self.assertEqual(sorted(handle["dip_ints/2/x"].keys()), ["1_2", "1_3", "1_4", "2_3", "2_4", "3_4"])
+            self.assertEqual(sorted(handle["dip_ints/3/z"].keys()), ["1_2_3", "1_2_4", "1_3_4", "2_3_4"])
+            self.assertEqual(handle["dip_ints/2/y/1_3"].shape, (36,))
+            self.assertEqual(handle["dip_ints/3/z/1_2_4"].shape, (216,))
 
         read_mol = self.make_molecule()
-        read_mol.dip_ints = [np.asarray([]) for _ in range(5)]
-        read_mol.ReadDipoles()
+        read_mol.dip_ints = [np.zeros((3, 0), dtype=float) for _ in range(5)]
+        read_mol.ReadDipolesAsArrays()
+        np.testing.assert_allclose(
+            read_mol.get_dipole_tensor(2, 1, (2, 0)),
+            self.raw_dips[(2, 1, (0, 2))].transpose(1, 0, 3, 2),
+        )
+        np.testing.assert_allclose(
+            read_mol.get_dipole_tensor(3, 2, (3, 0, 1)),
+            self.raw_dips[(3, 2, (0, 1, 3))].transpose(2, 0, 1, 5, 3, 4),
+        )
 
-        expected_two_mode = np.transpose(mol.dip_ints[1][1, 0, 2], (1, 0, 3, 2))
-        expected_three_mode = np.transpose(mol.dip_ints[2][2, 0, 1, 2], (2, 0, 1, 5, 3, 4))
-        np.testing.assert_allclose(read_mol.dip_ints[1][1, 2, 0], expected_two_mode)
-        np.testing.assert_allclose(read_mol.dip_ints[2][2, 2, 0, 1], expected_three_mode)
+        read_dense = self.make_molecule()
+        read_dense.dip_ints = [np.zeros((3, 0), dtype=float) for _ in range(5)]
+        read_dense.ReadDipoles()
+        np.testing.assert_allclose(
+            read_dense.dip_ints[1][1, 2, 0],
+            self.raw_dips[(2, 1, (0, 2))].transpose(1, 0, 3, 2),
+        )
+        np.testing.assert_allclose(
+            read_dense.dip_ints[2][2, 3, 0, 1],
+            self.raw_dips[(3, 2, (0, 1, 3))].transpose(2, 0, 1, 5, 3, 4),
+        )
 
 
 if __name__ == "__main__":

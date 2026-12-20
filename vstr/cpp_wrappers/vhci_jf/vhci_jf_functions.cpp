@@ -4921,19 +4921,22 @@ static inline long unsigned int PackedIntegralIndex(std::array<long unsigned int
     long unsigned int mode_idx = 0;
     for (size_t i = 0; i < Order; i++)
     {
-        mode_idx += BinomialNMode(modes[i] + i, i + 1);
+        mode_idx += BinomialNMode(modes[i], i + 1);
     }
 
-    long unsigned int bra_idx = FlattenPackedStateIndex<Order>(bra, MaxQ);
-    long unsigned int ket_idx = FlattenPackedStateIndex<Order>(ket, MaxQ);
-    if (bra_idx > ket_idx) std::swap(bra_idx, ket_idx);
-
-    long unsigned int packed_states = 1;
-    for (size_t i = 0; i < Order; i++) packed_states *= MaxQ;
-    long unsigned int packed_size = packed_states * (packed_states + 1) / 2;
-    // long unsigned int hermitian_idx = ket_idx * (ket_idx + 1) / 2 + bra_idx;
-    long unsigned int hermitian_idx = (bra_idx * packed_states) - (bra_idx * (bra_idx + 1) / 2) + ket_idx;
-    return mode_idx * packed_size + hermitian_idx;
+    long unsigned int pair_count = MaxQ * (MaxQ + 1) / 2;
+    long unsigned int state_idx = 0;
+    long unsigned int packed_size = 1;
+    for (size_t i = 0; i < Order; i++)
+    {
+        long unsigned int u = bra[i];
+        long unsigned int v = ket[i];
+        if (u > v) std::swap(u, v);
+        long unsigned int pair_idx = u * MaxQ - (u * (u + 1)) / 2 + v;
+        state_idx = state_idx * pair_count + pair_idx;
+        packed_size *= pair_count;
+    }
+    return mode_idx * packed_size + state_idx;
 }
 
 SpMat VCISparseHamNModeArray(std::vector<WaveFunction> &BasisSet1, std::vector<WaveFunction> &BasisSet2, std::vector<double> &Frequencies, double V0, double OneModePotential[], double TwoModePotential[], double ThreeModePotential[], double FourModePotential[], double FiveModePotential[], bool DiagonalBlock, int MaxNMode, int MaxQ)
@@ -4943,9 +4946,7 @@ SpMat VCISparseHamNModeArray(std::vector<WaveFunction> &BasisSet1, std::vector<W
 
     auto Idx1 = [&] (long unsigned int m, long unsigned int mi, long unsigned int mj)
     {
-        long unsigned int M = (unsigned long int) Frequencies.size();
-        long unsigned int N = (unsigned long int) MaxQ;
-        return m * N * N + mi * N + mj;
+        return PackedIntegralIndex<1>({m}, {mi}, {mj}, MaxQ);
     };
     auto Idx2 = [&] (long unsigned int m, long unsigned int n, long unsigned int mi, long unsigned int ni, long unsigned int mj, long unsigned int nj)
     {
@@ -5937,9 +5938,8 @@ double VCISparseHamNModeElementFromOM(WaveFunction &BasisSet1, WaveFunction &Bas
     return Vij;
 }
 
-double VCISparseHamNModeElementFromOMArray(WaveFunction &BasisSet1, WaveFunction &BasisSet2, std::vector<double> &Frequencies, double V0, std::vector<Eigen::VectorXd> &OneModeEig, double TwoModePotential[], double ThreeModePotential[], double FourModePotential[], double FiveModePotential[], int MaxQ)
+double VCISparseHamNModeElementFromOMArray(WaveFunction &BasisSet1, WaveFunction &BasisSet2, std::vector<double> &Frequencies, double V0, std::vector<Eigen::VectorXd> &OneModeEig, double TwoModePotential[], double ThreeModePotential[], double FourModePotential[], double FiveModePotential[], int MaxQ, int MaxNMode)
 {
-    int MaxNMode = 2;
     auto Idx2 = [&] (long unsigned int m, long unsigned int n, long unsigned int mi, long unsigned int ni, long unsigned int mj, long unsigned int nj)
     {
         return PackedIntegralIndex<2>({m, n}, {mi, ni}, {mj, nj}, MaxQ);
@@ -6403,15 +6403,13 @@ std::vector<WaveFunction> AddStatesHB2ModeArray(std::vector<WaveFunction> &Basis
 
     auto IdxS = [&] (long unsigned int i, long unsigned int j, long unsigned int ni, long unsigned int nj, long unsigned int m, long unsigned int I)
     {
-        long unsigned int NM = (unsigned long int) NModes;
         long unsigned int NQ = (unsigned long int) MaxQ;
-        return i * NM * NQ * NQ * NQ * NQ * 2 + j * NQ * NQ * NQ * NQ * 2 + ni * NQ * NQ * NQ * 2 + nj * NQ * NQ * 2 + m * 2 + I;
+        long unsigned int pair_idx = BinomialNMode(i, 1) + BinomialNMode(j, 2);
+        return pair_idx * NQ * NQ * NQ * NQ * 2 + ni * NQ * NQ * NQ * 2 + nj * NQ * NQ * 2 + m * 2 + I;
     };
     auto Idx2 = [&] (long unsigned int i, long unsigned int j, long unsigned int ni, long unsigned int nj, long unsigned int mi, long unsigned int mj)
     {
-        long unsigned int NM = (unsigned long int) NModes;
-        long unsigned int NQ = (unsigned long int) MaxQ;
-        return i * NM * NQ * NQ * NQ * NQ + j * NQ * NQ * NQ * NQ + ni * NQ * NQ * NQ + nj * NQ * NQ + mi * NQ + mj;
+        return PackedIntegralIndex<2>({i, j}, {ni, nj}, {mi, mj}, MaxQ);
     };
 
     std::vector<double> CVec;
@@ -6454,9 +6452,9 @@ std::vector<WaveFunction> AddStatesHB2ModeArray(std::vector<WaveFunction> &Basis
         std::vector<long unsigned int> MaxQuanta;
         std::vector<double> Freq;
         std::vector<Eigen::VectorXd> tmpvV;
-        double tmp3Mode[0];
-        double tmp4Mode[0];
-        double tmp5Mode[0];
+        double tmp3Mode[1] = {0.0};
+        double tmp4Mode[1] = {0.0};
+        double tmp5Mode[1] = {0.0};
 
         for (long unsigned int i = 0; i < NModes; i++) Freq.push_back(1.0);
         for (long unsigned int i = 0; i < NModes; i++) MaxQuanta.push_back(MaxQ);
@@ -6474,7 +6472,7 @@ std::vector<WaveFunction> AddStatesHB2ModeArray(std::vector<WaveFunction> &Basis
                         {
                             WaveFunction tmp = BasisSet[n];
                             tmp.Modes[i].Quanta = m;
-                            double Hnnmn = VCISparseHamNModeElementFromOMArray(BasisSet[n], tmp, Freq, 0.0, tmpvV, TwoModePotential, tmp3Mode, tmp4Mode, tmp5Mode, MaxQ);
+                            double Hnnmn = VCISparseHamNModeElementFromOMArray(BasisSet[n], tmp, Freq, 0.0, tmpvV, TwoModePotential, tmp3Mode, tmp4Mode, tmp5Mode, MaxQ, 2);
                             if (abs(CVec[n] * Hnnmn) >= eps)
                             {
                                 if (HashedBasisInit.count(tmp) == 0) HashedNewStates.insert(tmp);
@@ -6484,7 +6482,7 @@ std::vector<WaveFunction> AddStatesHB2ModeArray(std::vector<WaveFunction> &Basis
                         {
                             WaveFunction tmp = BasisSet[n];
                             tmp.Modes[j].Quanta = m;
-                            double Hnnmn = VCISparseHamNModeElementFromOMArray(BasisSet[n], tmp, Freq, 0.0, tmpvV, TwoModePotential, tmp3Mode, tmp4Mode, tmp5Mode, MaxQ);
+                            double Hnnmn = VCISparseHamNModeElementFromOMArray(BasisSet[n], tmp, Freq, 0.0, tmpvV, TwoModePotential, tmp3Mode, tmp4Mode, tmp5Mode, MaxQ, 2);
                             if (abs(CVec[n] * Hnnmn) >= eps)
                             {
                                 if (HashedBasisInit.count(tmp) == 0) HashedNewStates.insert(tmp);
@@ -6555,8 +6553,8 @@ SpMat DownFoldPT2NModeFromOMArray(VectorXd C, std::vector<WaveFunction> &BasisSe
         {
             for (unsigned int a = 0; a < PTBasisSet.size(); a++)
             {
-                double Hia = VCISparseHamNModeElementFromOMArray(BasisSet[i], PTBasisSet[a], Frequencies, V0, OneModeEig, TwoModePotential, ThreeModePotential, FourModePotential, FiveModePotential, MaxQ);
-                double Haj = VCISparseHamNModeElementFromOMArray(BasisSet[j], PTBasisSet[a], Frequencies, V0, OneModeEig, TwoModePotential, ThreeModePotential, FourModePotential, FiveModePotential, MaxQ);
+                double Hia = VCISparseHamNModeElementFromOMArray(BasisSet[i], PTBasisSet[a], Frequencies, V0, OneModeEig, TwoModePotential, ThreeModePotential, FourModePotential, FiveModePotential, MaxQ, MaxNMode);
+                double Haj = VCISparseHamNModeElementFromOMArray(BasisSet[j], PTBasisSet[a], Frequencies, V0, OneModeEig, TwoModePotential, ThreeModePotential, FourModePotential, FiveModePotential, MaxQ, MaxNMode);
                 dHij += Hia * Haj / (w - Ea[a]);
             }
             if (abs(dHij) > thr)

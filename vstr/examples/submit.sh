@@ -15,5 +15,5 @@ export OPENBLAS_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 export MKL_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 
 # Move to the submission directory and run
-#python calc_ints.py water_dimer.xyz > stdout
+python calc_ints.py water_dimer.xyz > stdout
 python run_vhci.py water_dimer.xyz > stdout_vhci

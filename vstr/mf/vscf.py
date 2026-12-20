@@ -322,6 +322,7 @@ def GetFock(mVSCF, hs = None, Cs = None, CalcE = False):
     return Fs
 
 def GetFockNMode(mVSCF, ModeOcc1 = None, ModeOcc2 = None, Cs = None, CalcE = False):
+    from vstr.nmode.mol import _get_nmode_tensor_from_packed
     if ModeOcc1 is None:
         ModeOcc1 = mVSCF.ModeOcc
     if ModeOcc2 is None:
@@ -331,54 +332,35 @@ def GetFockNMode(mVSCF, ModeOcc1 = None, ModeOcc2 = None, Cs = None, CalcE = Fal
         Cs = mVSCF.Cs
 
     ints = mVSCF.ContractIntegrals(Cs)[0]
+    k = mVSCF.mol.ngridpts
     Vmf = np.zeros((mVSCF.MaxQuanta[0], mVSCF.MaxQuanta[0]))
-    for n in range(mVSCF.mol.Order):
-        if n == 1:
-            for j in range(1, mVSCF.NModes):
-                Vmf += ints[n][0, j][:, ModeOcc1[j], :, ModeOcc2[j]]
-        if n == 2:
-            for j in range(1, mVSCF.NModes):
-                for k in range(j + 1, mVSCF.NModes):
-                    Vmf += ints[n][0, j, k][:, ModeOcc1[j], ModeOcc1[k], :, ModeOcc2[j], ModeOcc2[k]]
+    if mVSCF.mol.Order >= 2:
+        for j in range(1, mVSCF.NModes):
+            v0j = _get_nmode_tensor_from_packed(ints[1], 2, (0, j), k)
+            Vmf += v0j[:, ModeOcc1[j], :, ModeOcc2[j]]
+    if mVSCF.mol.Order >= 3:
+        for j in range(1, mVSCF.NModes):
+            for l in range(j + 1, mVSCF.NModes):
+                v0jl = _get_nmode_tensor_from_packed(ints[2], 3, (0, j, l), k)
+                Vmf += v0jl[:, ModeOcc1[j], ModeOcc1[l], :, ModeOcc2[j], ModeOcc2[l]]
 
     Fs = []
     for i in range(mVSCF.NModes):
         F = np.zeros((mVSCF.MaxQuanta[i], mVSCF.MaxQuanta[i]))
         np.fill_diagonal(F, mVSCF.mol.onemode_eig[i])
-        #F = ints[0][i]
-        #Vmf += (F - np.diag(np.diag(F)))
-        '''
-        if CalcE:
-            V0 = mVSCF.mol.V0
-            if mVSCF.mol.Order > 0:
-                for j in range(mVSCF.NModes):
-                    if j != i:
-                        if ModeOcc1[j] == ModeOcc2[j]:
-                            V0 += ints[0][j][ModeOcc1[j], ModeOcc2[j]]
-            if mVSCF.mol.Order > 1:
-                for j in range(mVSCF.NModes):
-                    for k in range(mVSCF.NModes):
-                        if j != i and k != i:
-                            V0 += ints[1][j, k][ModeOcc1[j], ModeOcc1[k], ModeOcc2[j], ModeOcc2[k]]
-            if mVSCF.mol.Order > 2:
-                for j in range(mVSCF.NModes):
-                    for k in range(mVSCF.NModes):
-                        for l in range(mVSCF.NModes):
-                            if j != i and k != i and l != i:
-                                V0 += ints[2][j, k, l][ModeOcc1[j], ModeOcc1[k], ModeOcc1[l], ModeOcc2[j], ModeOcc2[k], ModeOcc2[l]]
-            #F += np.eye(mVSCF.MaxQuanta[i]) * V0
-        '''
         if mVSCF.mol.Order > 1:
             for j in range(mVSCF.NModes):
                 if j != i:
-                    F += ints[1][i, j][:, ModeOcc1[j], :, ModeOcc2[j]]
+                    vij = _get_nmode_tensor_from_packed(ints[1], 2, (i, j), k)
+                    F += vij[:, ModeOcc1[j], :, ModeOcc2[j]]
         if mVSCF.mol.Order > 2:
             for j in range(mVSCF.NModes):
-                for k in range(j + 1, mVSCF.NModes):
-                    if j != i and k != i:
-                        F += ints[2][i, j, k][:, ModeOcc1[j], ModeOcc1[k], :, ModeOcc2[j], ModeOcc2[k]]
-        #if i == 0:
-        #    Vmf += np.eye(mVSCF.MaxQuanta[0]) * mVSCF.mol.V0
+                if j == i:
+                    continue
+                for l in range(j + 1, mVSCF.NModes):
+                    if l != i:
+                        vijl = _get_nmode_tensor_from_packed(ints[2], 3, (i, j, l), k)
+                        F += vijl[:, ModeOcc1[j], ModeOcc1[l], :, ModeOcc2[j], ModeOcc2[l]]
         Fs.append(F)
         if CalcE:
             mVSCF.ESCF = mVSCF.CalcESCF(ModeOcc = ModeOcc1, V0 = Vmf)
@@ -760,45 +742,66 @@ class NModeVSCF(VSCF):
         self.__dict__.update(kwargs)
 
     def ContractIntegrals(self, Cs = None, withDipole = False):
+        from itertools import combinations
+        from vstr.nmode.mol import (
+            _nmode_mode_count,
+            _nmode_mode_index,
+            _nmode_packed_size,
+            _pack_nmode_integral,
+            _get_nmode_tensor_from_packed,
+        )
         if Cs is None:
             Cs = self.Cs
-        ints = [np.asarray([]), np.asarray([[[[[[]]]]]]), np.asarray([[[[[[[[[]]]]]]]]])]
+        k = self.mol.ngridpts
+        ints = [np.zeros((0,), dtype = float) for _ in range(max(3, self.mol.Order))]
         for n in range(self.mol.Order):
+            order = n + 1
+            combo_count = _nmode_mode_count(self.NModes, order)
+            packed_size = _nmode_packed_size(order, k)
+            if combo_count == 0:
+                continue
+            ints[n] = np.empty((combo_count, packed_size), dtype = float)
             if n == 0:
-                ints[0] = np.empty(self.NModes, dtype = object)
                 for i in range(self.NModes):
-                    ints[0][i] = self.Cs[i].T @ np.diag(self.mol.onemode_eig[i]) @ self.Cs[i]
-            if n == 1:
-                ints[1] = np.empty((self.NModes, self.NModes), dtype = object)
-                for i in range(self.NModes):
-                    for j in range(self.NModes):
-                        ints[1][i, j] = np.einsum('ip,jq,ijkl,kr,ls->pqrs', self.Cs[i], self.Cs[j], self.mol.ints[1][i, j], self.Cs[i], self.Cs[j], optimize = True)
-            if n == 2:
-                ints[2] = np.empty((self.NModes, self.NModes, self.NModes), dtype = object)
-                for i in range(self.NModes):
-                    for j in range(self.NModes):
-                        for k in range(self.NModes):
-                            ints[2][i, j, k] = np.einsum('ip,jq,kr,ijklmn,ls,mt,nu->pqrstu', self.Cs[i], self.Cs[j], self.Cs[k], self.mol.ints[2][i, j, k], self.Cs[i], self.Cs[j], self.Cs[k], optimize = True)
+                    contracted = Cs[i].T @ np.diag(self.mol.onemode_eig[i]) @ Cs[i]
+                    ints[0][i] = _pack_nmode_integral(contracted)
+            elif n == 1:
+                for i, j in combinations(range(self.NModes), 2):
+                    tensor = _get_nmode_tensor_from_packed(self.mol.ints[1], 2, (i, j), k)
+                    contracted = np.einsum('ip,jq,ijkl,kr,ls->pqrs', Cs[i], Cs[j], tensor, Cs[i], Cs[j], optimize = True)
+                    ints[1][_nmode_mode_index((i, j))] = _pack_nmode_integral(contracted)
+            elif n == 2:
+                for i, j, l in combinations(range(self.NModes), 3):
+                    tensor = _get_nmode_tensor_from_packed(self.mol.ints[2], 3, (i, j, l), k)
+                    contracted = np.einsum('ip,jq,kr,ijklmn,ls,mt,nu->pqrstu', Cs[i], Cs[j], Cs[l], tensor, Cs[i], Cs[j], Cs[l], optimize = True)
+                    ints[2][_nmode_mode_index((i, j, l))] = _pack_nmode_integral(contracted)
         
         dip_ints = None
         if withDipole:
-            dip_ints = [np.asarray([[]] * 3), np.asarray([[[[[[[]]]]]]] * 3), np.asarray([[[[[[[[[[]]]]]]]]]] * 3)]
+            dip_ints = [np.zeros((3, 0), dtype = float) for _ in range(max(3, self.mol.Order))]
             for n in range(self.mol.Order):
-                if n == 0:
-                    dip_ints[0] = np.empty((3, self.NModes), dtype = object)
-                    for i in range(self.NModes):
-                        dip_ints[0][i] = np.einsum('ip,jq,xij->xpq', self.Cs[i], self.Cs[i], self.mol.dip_ints[i], optimize = True)
-                if n == 1:
-                    dip_ints[1] = np.empty((3, self.NModes, self.NModes), dtype = object)
-                    for i in range(self.NModes):
-                        for j in range(self.NModes):
-                            dip_ints[1][i, j] = np.einsum('ip,jq,xijkl,kr,ls->xpqrs', self.Cs[i], self.Cs[j], self.mol.dip_ints[1][i, j], self.Cs[i], self.Cs[j], optimize = True)
-                if n == 2:
-                    dip_ints[2] = np.empty((3, self.NModes, self.NModes, self.NModes), dtype = object)
-                    for i in range(self.NModes):
-                        for j in range(self.NModes):
-                            for k in range(self.NModes):
-                                dip_ints[2][i, j, k] = np.einsum('ip,jq,kr,xijklm,ls,mt,nu->xpqrstu', self.Cs[i], self.Cs[j], self.Cs[k], self.mol.dip_ints[2][i, j, k], self.Cs[i], self.Cs[j], self.Cs[k], optimize = True)
+                order = n + 1
+                combo_count = _nmode_mode_count(self.NModes, order)
+                packed_size = _nmode_packed_size(order, k)
+                if combo_count == 0:
+                    continue
+                dip_ints[n] = np.empty((3, combo_count, packed_size), dtype = float)
+                for x in range(3):
+                    if n == 0:
+                        for i in range(self.NModes):
+                            tensor = _get_nmode_tensor_from_packed(self.mol.dip_ints[0][x], 1, (i,), k)
+                            contracted = np.einsum('ip,ij,jq->pq', Cs[i], tensor, Cs[i], optimize = True)
+                            dip_ints[0][x, i] = _pack_nmode_integral(contracted)
+                    elif n == 1:
+                        for i, j in combinations(range(self.NModes), 2):
+                            tensor = _get_nmode_tensor_from_packed(self.mol.dip_ints[1][x], 2, (i, j), k)
+                            contracted = np.einsum('ip,jq,ijkl,kr,ls->pqrs', Cs[i], Cs[j], tensor, Cs[i], Cs[j], optimize = True)
+                            dip_ints[1][x, _nmode_mode_index((i, j))] = _pack_nmode_integral(contracted)
+                    elif n == 2:
+                        for i, j, l in combinations(range(self.NModes), 3):
+                            tensor = _get_nmode_tensor_from_packed(self.mol.dip_ints[2][x], 3, (i, j, l), k)
+                            contracted = np.einsum('ip,jq,kr,ijklmn,ls,mt,nu->pqrstu', Cs[i], Cs[j], Cs[l], tensor, Cs[i], Cs[j], Cs[l], optimize = True)
+                            dip_ints[2][x, _nmode_mode_index((i, j, l))] = _pack_nmode_integral(contracted)
         return ints, dip_ints
 
 if __name__ == "__main__":

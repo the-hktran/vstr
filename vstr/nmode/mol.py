@@ -5,7 +5,7 @@ import numpy as np
 import scipy
 import numdifftools as nd
 import h5py
-from itertools import permutations, combinations_with_replacement, product
+from itertools import permutations, combinations, combinations_with_replacement, product
 from vstr.utils import init_funcs, constants
 from vstr.ff.force_field import ScaleFC_me
 from vstr.cpp_wrappers.vhci_jf.vhci_jf_functions import VCISparseHamNMode
@@ -27,27 +27,166 @@ def triangle_numbers(n):
 def fourth_coeff(n):
     return n * (n**2 + 3*n - 1) // 3
 
+NMODE_STORAGE_FORMAT = "canonical_per_mode_sym_packed"
+LEGACY_NMODE_STORAGE_FORMAT = "canonical_hermitian_packed"
+
+def _comb(n, k):
+    if k < 0 or k > n:
+        return 0
+    if k == 0 or k == n:
+        return 1
+    k = min(k, n - k)
+    value = 1
+    for i in range(1, k + 1):
+        value = value * (n - k + i) // i
+    return value
+
+def _nmode_pair_count(ngridpts):
+    return ngridpts * (ngridpts + 1) // 2
+
+def _nmode_pair_index(bra, ket, ngridpts):
+    if bra > ket:
+        bra, ket = ket, bra
+    return bra * ngridpts - (bra * (bra + 1) // 2) + ket
+
+def _nmode_mode_count(nmodes, order):
+    return _comb(nmodes, order)
+
 def _nmode_mode_index(indices):
-    return sum(math.comb(mode + i, i + 1) for i, mode in enumerate(indices))
+    sorted_indices = tuple(indices)
+    for i in range(1, len(sorted_indices)):
+        if sorted_indices[i] <= sorted_indices[i - 1]:
+            raise ValueError(
+                "Mode indices must be strictly increasing for compact n-mode storage, got %s"
+                % (sorted_indices,)
+            )
+    return sum(_comb(mode, i + 1) for i, mode in enumerate(sorted_indices))
+
+def _legacy_nmode_mode_index(indices):
+    return sum(_comb(mode + i, i + 1) for i, mode in enumerate(indices))
 
 def _nmode_packed_size(order, ngridpts):
+    return _nmode_pair_count(ngridpts) ** order
+
+def _legacy_nmode_packed_size(order, ngridpts):
     nstates = ngridpts ** order
     return nstates * (nstates + 1) // 2
 
 def _pack_nmode_integral(tensor):
-    order = tensor.ndim // 2
-    nstates = tensor.shape[0] ** order
-    matrix = np.reshape(np.asarray(tensor), (nstates, nstates))
-    upper = np.triu_indices(nstates)
-    return np.ascontiguousarray(matrix[upper])
+    """Pack a real local n-mode integral tensor using independent per-mode symmetry.
+
+    A tensor of shape (K, ..., K) with 2*order axes ordered as
+    (n_0, ..., n_{order-1}, m_0, ..., m_{order-1}) satisfies
+    T[..., n_a, ..., m_a, ...] == T[..., m_a, ..., n_a, ...]
+    independently for every mode a = 0, ..., order - 1.
+    Returns a contiguous 1D float64 array of length (K * (K + 1) // 2) ** order
+    indexed in base-P row-major order where p_a is the upper-triangular pair index
+    of (min(n_a, m_a), max(n_a, m_a)).
+    """
+    arr = np.asarray(tensor, dtype=float)
+    order = arr.ndim // 2
+    ngridpts = arr.shape[0]
+    iu, iv = np.triu_indices(ngridpts)
+    interleaved_axes = tuple(idx for a in range(order) for idx in (a, a + order))
+    cur = np.transpose(arr, interleaved_axes)
+    for a in range(order):
+        leading = cur.shape[:a]
+        trailing = cur.shape[a + 2:]
+        cur = cur.reshape(leading + (ngridpts, ngridpts) + trailing)
+        cur = cur[(slice(None),) * a + (iu, iv)]
+    return np.ascontiguousarray(cur.reshape(-1), dtype=float)
 
 def _unpack_nmode_integral(packed_tensor, order, ngridpts):
+    """Unpack a per-mode-symmetric 1D integral array back to shape (K,) * (2 * order)."""
+    packed = np.asarray(packed_tensor, dtype=float)
+    pair_count = _nmode_pair_count(ngridpts)
+    iu, iv = np.triu_indices(ngridpts)
+    cur = packed.reshape((pair_count,) * order)
+    for a in range(order):
+        # Expand packed axis at position 2*a into two axes (n_a, m_a) of size K.
+        pos = 2 * a
+        leading = cur.shape[:pos]
+        trailing = cur.shape[pos + 1:]
+        expanded = np.empty(leading + (ngridpts, ngridpts) + trailing, dtype=packed.dtype)
+        idx_uv = (slice(None),) * pos + (iu, iv)
+        idx_vu = (slice(None),) * pos + (iv, iu)
+        expanded[idx_uv] = cur
+        expanded[idx_vu] = cur
+        cur = expanded
+    bra_axes = tuple(2 * a for a in range(order))
+    ket_axes = tuple(2 * a + 1 for a in range(order))
+    return np.transpose(cur, bra_axes + ket_axes)
+
+def _unpack_legacy_hermitian_integral(packed_tensor, order, ngridpts):
     nstates = ngridpts ** order
     matrix = np.zeros((nstates, nstates), dtype=packed_tensor.dtype)
     upper = np.triu_indices(nstates)
     matrix[upper] = packed_tensor
     matrix[(upper[1], upper[0])] = packed_tensor
     return np.reshape(matrix, (ngridpts,) * (2 * order))
+
+def _detect_and_unpack_dataset(dataset, order, ngridpts):
+    arr = np.asarray(dataset, dtype=float)
+    if arr.ndim == 2 * order:
+        return arr
+    if arr.ndim == 1:
+        if arr.size == _nmode_packed_size(order, ngridpts):
+            return _unpack_nmode_integral(arr, order, ngridpts)
+        if arr.size == _legacy_nmode_packed_size(order, ngridpts):
+            return _unpack_legacy_hermitian_integral(arr, order, ngridpts)
+    raise ValueError(
+        "Unrecognized n-mode integral dataset shape %s for order=%d, ngridpts=%d"
+        % (arr.shape, order, ngridpts)
+    )
+
+def _detect_and_pack_dataset(dataset, order, ngridpts):
+    arr = np.asarray(dataset, dtype=float)
+    if arr.ndim == 1 and arr.size == _nmode_packed_size(order, ngridpts):
+        return np.ascontiguousarray(arr, dtype=float)
+    return _pack_nmode_integral(_detect_and_unpack_dataset(arr, order, ngridpts))
+
+def _is_packed_nmode_array(arr, nmodes, order, ngridpts):
+    a = np.asarray(arr)
+    return (
+        a.dtype != object
+        and a.ndim == 2
+        and a.shape == (_nmode_mode_count(nmodes, order), _nmode_packed_size(order, ngridpts))
+    )
+
+def _get_nmode_tensor_from_packed(ints_order, order, indices, ngridpts):
+    """Return the dense (K,) * (2 * order) tensor for any mode tuple `indices`."""
+    idx_tuple = tuple(indices)
+    if len(idx_tuple) != order:
+        raise ValueError("Expected %d mode indices, got %s" % (order, idx_tuple))
+    if getattr(ints_order, "dtype", None) == object:
+        return np.asarray(ints_order[idx_tuple], dtype=float)
+    if len(set(idx_tuple)) < order:
+        return np.zeros((ngridpts,) * (2 * order), dtype=float)
+    perm = tuple(np.argsort(idx_tuple, kind='stable'))
+    canonical_indices = tuple(idx_tuple[i] for i in perm)
+    mode_idx = _nmode_mode_index(canonical_indices)
+    tensor = _unpack_nmode_integral(ints_order[mode_idx], order, ngridpts)
+    if canonical_indices == idx_tuple:
+        return tensor
+    inverse_perm = tuple(np.argsort(perm))
+    axes = inverse_perm + tuple(i + order for i in inverse_perm)
+    return np.transpose(tensor, axes)
+
+def _get_nmode_element_from_packed(ints_order, order, indices, bra, ket, ngridpts):
+    """O(order) lookup of a single n-mode integral element without unpacking."""
+    idx_tuple = tuple(indices)
+    if getattr(ints_order, "dtype", None) == object:
+        return float(ints_order[idx_tuple][tuple(bra) + tuple(ket)])
+    if len(set(idx_tuple)) < order:
+        return 0.0
+    perm = sorted(range(order), key=lambda a: idx_tuple[a])
+    canonical_indices = tuple(idx_tuple[a] for a in perm)
+    mode_idx = _nmode_mode_index(canonical_indices)
+    pair_count = _nmode_pair_count(ngridpts)
+    state_idx = 0
+    for a in perm:
+        state_idx = state_idx * pair_count + _nmode_pair_index(bra[a], ket[a], ngridpts)
+    return float(ints_order[mode_idx, state_idx])
 
 def _canonicalize_nmode_tensor(indices, tensor):
     perm = tuple(np.argsort(indices, kind='stable'))
@@ -323,13 +462,25 @@ class Molecule():
 
         self.CoM = self.calc_com(self.nm.x0)
 
+    def get_integral_tensor(self, order, indices):
+        return _get_nmode_tensor_from_packed(self.ints[order - 1], order, indices, self.ngridpts)
+
+    def get_integral_element(self, order, indices, bra, ket):
+        return _get_nmode_element_from_packed(self.ints[order - 1], order, indices, bra, ket, self.ngridpts)
+
+    def get_dipole_tensor(self, order, x, indices):
+        return _get_nmode_tensor_from_packed(self.dip_ints[order - 1][x], order, indices, self.ngridpts)
+
+    def get_dipole_element(self, order, x, indices, bra, ket):
+        return _get_nmode_element_from_packed(self.dip_ints[order - 1][x], order, indices, bra, ket, self.ngridpts)
+
     def CalcNModePotential(self, Order = None, OrderPlus = None):
         if Order is None:
             Order = self.Order
         if OrderPlus is None:
             OrderPlus = self.OrderPlus
         self.nmode = NModePotential(self.nm)
-        self.ints = [np.asarray([]), np.asarray([[[[[[]]]]]]), np.asarray([[[[[[[[[]]]]]]]]]), np.asarray([[[[[[[[[[[[[]]]]]]]]]]]]]), np.asarray([[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]])]
+        self.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
         if self.ReadInt:
             #self.ReadIntegrals()
             self.ReadIntegralsAsArrays()
@@ -342,7 +493,8 @@ class Molecule():
                 if i == 0 and self.use_onemode_states:
                     for j in range(self.Nm):
                         OMBasis = init_funcs.InitGridBasis([self.Frequencies[j]], [self.ngridpts])[0]
-                        OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], 0.0, [self.ints[0][j].tolist()], self.ints[1].tolist(), self.ints[2].tolist(), True)
+                        om_int = self.get_integral_tensor(1, (j,))
+                        OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], 0.0, [om_int.tolist()], [[[[[[]]]]]], [[[[[[[[[]]]]]]]]], True)
                         e, v = np.linalg.eigh(OMH.todense())
                         self.onemode_coeff.append(v)
                         self.onemode_eig.append(e)
@@ -388,12 +540,13 @@ class Molecule():
             ints1 = self.nmode.get_ints(1, ngridpts = self.ngridpts, onemode_coeff = self.onemode_coeff)
             for j in range(self.Nm):
                 OMBasis = init_funcs.InitGridBasis([self.Frequencies[j]], [self.ngridpts])[0]
-                OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], self.V0, [self.ints[0][j].tolist()], [[[[[[]]]]]], [[[[[[[[[]]]]]]]]], True)
+                om_int = _get_nmode_tensor_from_packed(ints1, 1, (j,), self.ngridpts)
+                OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], self.V0, [om_int.tolist()], [[[[[[]]]]]], [[[[[[[[[]]]]]]]]], True)
                 e, v = np.linalg.eigh(OMH.todense())
                 self.onemode_coeff.append(v)
                 self.onemode_eig.append(e)
 
-        self.dip_ints = [np.asarray([[]] * 3), np.asarray([[[[[[[]]]]]]] * 3), np.asarray([[[[[[[[[[]]]]]]]]]] * 3), np.asarray([[[[[[[[[[[[[]]]]]]]]]]]]] * 3), np.asarray([[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]] * 3)]
+        self.dip_ints = [np.zeros((3, 0), dtype=float) for _ in range(5)]
         if self.ReadDip:
             #self.ReadDipoles()
             self.ReadDipolesAsArrays()
@@ -405,26 +558,10 @@ class Molecule():
 
         # separate dipole and energy as necessary
         if self.usePyPotDip and not self.ReadDip:
-            self.ints = [np.asarray([]), np.asarray([[[[[[]]]]]]), np.asarray([[[[[[[[[]]]]]]]]])]
+            self.ints = [np.zeros((0,), dtype=float) for _ in range(5)]
             for n in range(Order):
-                if n + 1 == 1:
-                    self.ints[n] = np.empty(self.Nm, dtype=object)
-                    for i in range(self.Nm):
-                        self.ints[n][i] = self.dip_ints[n][0][i] * constants.AU_TO_INVCM
-                    self.dip_ints[n] = np.delete(self.dip_ints[n], (0), axis = 0)
-                if n + 1 == 2:
-                    self.ints[n] = np.empty((self.Nm, self.Nm), dtype=object)
-                    for i in range(self.Nm):
-                        for j in range(self.Nm):
-                            self.ints[n][i, j] = self.dip_ints[n][0][i, j] * constants.AU_TO_INVCM
-                    self.dip_ints[n] = np.delete(self.dip_ints[n], (0), axis = 0)
-                if n + 1 == 3:
-                    self.ints[n] = np.empty((self.Nm, self.Nm, self.Nm), dtype=object)
-                    for i in range(self.Nm):
-                        for j in range(self.Nm):
-                            for k in range(self.Nm):
-                                self.ints[n][i, j, k] = self.dip_ints[n][0][i, j, k] * constants.AU_TO_INVCM
-                    self.dip_ints[n] = np.delete(self.dip_ints[n], (0), axis = 0)
+                self.ints[n] = np.ascontiguousarray(self.dip_ints[n][0] * constants.AU_TO_INVCM, dtype=float)
+                self.dip_ints[n] = np.ascontiguousarray(self.dip_ints[n][1:], dtype=float)
 
     def CalcNModeInvInertia(self, Order = None):
         if Order is None:
@@ -436,7 +573,8 @@ class Molecule():
             ints1 = self.nmode.get_ints(1, ngridpts = self.ngridpts, onemode_coeff = self.onemode_coeff)
             for j in range(self.Nm):
                 OMBasis = init_funcs.InitGridBasis([self.Frequencies[j]], [self.ngridpts])[0]
-                OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], self.V0, [self.ints[0][j].tolist()], [[[[[[]]]]]], [[[[[[[[[]]]]]]]]], True)
+                om_int = _get_nmode_tensor_from_packed(ints1, 1, (j,), self.ngridpts)
+                OMH = VCISparseHamNMode(OMBasis, OMBasis, [self.Frequencies[j]], self.V0, [om_int.tolist()], [[[[[[]]]]]], [[[[[[[[[]]]]]]]]], True)
                 e, v = np.linalg.eigh(OMH.todense())
                 self.onemode_coeff.append(v)
                 self.onemode_eig.append(e)
@@ -469,22 +607,29 @@ class Molecule():
             MaxOrder = self.Order
         else:
             MaxOrder = self.OrderPlus
-        
+
+        def get_packed_entry(order, indices):
+            order_ints = self.ints[order - 1]
+            if _is_packed_nmode_array(order_ints, self.Nm, order, self.ngridpts):
+                return np.ascontiguousarray(order_ints[_nmode_mode_index(indices)], dtype=float)
+            dataset = order_ints[indices]
+            if np.asarray(dataset).ndim == 1 and np.asarray(dataset).size == _nmode_packed_size(order, self.ngridpts):
+                return np.ascontiguousarray(dataset, dtype=float)
+            _, canonical_tensor = _canonicalize_nmode_tensor(indices, dataset)
+            return _pack_nmode_integral(canonical_tensor)
+
         with h5py.File(IntsFile, "a") as f:
             if "ints" in f:
                 del f["ints"]
             g = f.create_group("ints")
-            g.attrs["storage"] = "canonical_hermitian_packed"
-            g1 = g.create_group("1")
-            for i in range(self.Nm):
-                g1.create_dataset("%d" % (i + 1), data = self.ints[0][i])
-            for order in range(2, MaxOrder + 1):
+            g.attrs["storage"] = NMODE_STORAGE_FORMAT
+            g.attrs["nmodes"] = self.Nm
+            g.attrs["ngridpts"] = self.ngridpts
+            for order in range(1, MaxOrder + 1):
                 group = g.create_group("%d" % order)
-                for indices in combinations_with_replacement(range(self.Nm), order):
-                    dataset = self.ints[order - 1][indices]
-                    _, canonical_tensor = _canonicalize_nmode_tensor(indices, dataset)
+                for indices in combinations(range(self.Nm), order):
                     name = "_".join(str(i + 1) for i in indices)
-                    group.create_dataset(name, data = _pack_nmode_integral(canonical_tensor))
+                    group.create_dataset(name, data = get_packed_entry(order, indices))
 
             if self.use_onemode_states:
                 if "onemode_coeff" in f:
@@ -527,27 +672,31 @@ class Molecule():
         if IntsFile is None:
             IntsFile = self.IntsFile
         cart_coord = ['x', 'y', 'z']
+
+        def get_packed_dipole_entry(order, x, indices):
+            order_dips = self.dip_ints[order - 1][x]
+            if _is_packed_nmode_array(order_dips, self.Nm, order, self.ngridpts):
+                return np.ascontiguousarray(order_dips[_nmode_mode_index(indices)], dtype=float)
+            dataset = order_dips[indices]
+            if np.asarray(dataset).ndim == 1 and np.asarray(dataset).size == _nmode_packed_size(order, self.ngridpts):
+                return np.ascontiguousarray(dataset, dtype=float)
+            _, canonical_tensor = _canonicalize_nmode_tensor(indices, dataset)
+            return _pack_nmode_integral(canonical_tensor)
         
         with h5py.File(IntsFile, "a") as f:
             if "dip_ints" in f:
                 del f["dip_ints"]
             g = f.create_group("dip_ints")
-            g.attrs["storage"] = "canonical_hermitian_packed"
-            g1 = g.create_group("1")
-            for x in range(3):
-                g1x = g1.create_group(cart_coord[x])
-                for i in range(self.Nm):
-                    g1x.create_dataset("%d" % (i + 1), data = self.dip_ints[0][x, i])
-            if self.Order >= 2:
-                for order in range(2, self.Order + 1):
-                    group = g.create_group("%d" % order)
-                    for x in range(3):
-                        gx = group.create_group(cart_coord[x])
-                        for indices in combinations_with_replacement(range(self.Nm), order):
-                            dataset = self.dip_ints[order - 1][x][indices]
-                            _, canonical_tensor = _canonicalize_nmode_tensor(indices, dataset)
-                            name = "_".join(str(i + 1) for i in indices)
-                            gx.create_dataset(name, data = _pack_nmode_integral(canonical_tensor))
+            g.attrs["storage"] = NMODE_STORAGE_FORMAT
+            g.attrs["nmodes"] = self.Nm
+            g.attrs["ngridpts"] = self.ngridpts
+            for order in range(1, self.Order + 1):
+                group = g.create_group("%d" % order)
+                for x in range(3):
+                    gx = group.create_group(cart_coord[x])
+                    for indices in combinations(range(self.Nm), order):
+                        name = "_".join(str(i + 1) for i in indices)
+                        gx.create_dataset(name, data = get_packed_dipole_entry(order, x, indices))
 
             if self.use_onemode_states:
                 if "onemode_coeff" in f:
@@ -623,39 +772,31 @@ class Molecule():
             def read_integral(order, indices):
                 perm = tuple(np.argsort(indices, kind='stable'))
                 canonical_indices = tuple(indices[i] for i in perm)
-                dataset = f["ints/%d/%s" % (order, "_".join(str(i + 1) for i in canonical_indices))][()]
-                if np.asarray(dataset).ndim == 1:
-                    tensor = _unpack_nmode_integral(np.asarray(dataset), order, self.ngridpts)
-                else:
-                    tensor = np.asarray(dataset)
+                key = "ints/%d/%s" % (order, "_".join(str(i + 1) for i in canonical_indices))
+                if key not in f:
+                    if order >= 2 and len(set(canonical_indices)) < order:
+                        return np.zeros((self.ngridpts,) * (2 * order), dtype=float)
+                    raise KeyError("Missing integral dataset: %s" % key)
+                tensor = _detect_and_unpack_dataset(f[key][()], order, self.ngridpts)
                 if canonical_indices == tuple(indices):
                     return tensor
                 inverse_perm = tuple(np.argsort(perm))
                 axes = inverse_perm + tuple(i + order for i in inverse_perm)
                 return np.transpose(tensor, axes)
+
             for n in range(MaxOrder):
-                if n == 0:
-                    self.ints[n] = np.empty(self.Nm, dtype = object)
-                    for i in range(self.Nm):
-                        self.ints[n][i] = f["ints/%d/%d" % (n + 1, i + 1)][()]
-                if n == 1:
-                    self.ints[n] = np.empty((self.Nm, self.Nm), dtype = object)
-                    for i in range(self.Nm):
-                        for j in range(self.Nm):
-                            self.ints[n][i, j] = read_integral(n + 1, (i, j))
-                if n == 2:
-                    self.ints[n] = np.empty((self.Nm, self.Nm, self.Nm), dtype = object)
-                    for i in range(self.Nm):
-                        for j in range(self.Nm):
-                            for k in range(self.Nm):
-                                self.ints[n][i, j, k] = read_integral(n + 1, (i, j, k))
+                order = n + 1
+                self.ints[n] = np.empty((self.Nm,) * order, dtype = object)
+                for indices in product(range(self.Nm), repeat = order):
+                    self.ints[n][indices] = read_integral(order, indices)
     
-            self.onemode_eig = []
-            for i in range(self.Nm):
-                self.onemode_eig.append(f["onemode_eig/%d" % (i + 1)][()])
-            self.onemode_coeff = []
-            for i in range(self.Nm):
-                self.onemode_coeff.append(f["onemode_coeff/%d" % (i + 1)][()])
+            if self.use_onemode_states:
+                self.onemode_eig = []
+                for i in range(self.Nm):
+                    self.onemode_eig.append(f["onemode_eig/%d" % (i + 1)][()])
+                self.onemode_coeff = []
+                for i in range(self.Nm):
+                    self.onemode_coeff.append(f["onemode_coeff/%d" % (i + 1)][()])
 
     def ReadDipoles(self, IntsFile = None):
         if IntsFile is None:
@@ -663,16 +804,15 @@ class Molecule():
         cart_coord = ['x', 'y', 'z']
 
         with h5py.File(IntsFile, "r") as f:
-            storage = f["dip_ints"].attrs.get("storage", "")
-
             def read_dipole_integral(order, x, indices):
                 perm = tuple(np.argsort(indices, kind='stable'))
                 canonical_indices = tuple(indices[i] for i in perm)
-                dataset = f["dip_ints/%d/%s/%s" % (order, cart_coord[x], "_".join(str(i + 1) for i in canonical_indices))][()]
-                if np.asarray(dataset).ndim == 1:
-                    tensor = _unpack_nmode_integral(np.asarray(dataset), order, self.ngridpts)
-                else:
-                    tensor = np.asarray(dataset)
+                key = "dip_ints/%d/%s/%s" % (order, cart_coord[x], "_".join(str(i + 1) for i in canonical_indices))
+                if key not in f:
+                    if order >= 2 and len(set(canonical_indices)) < order:
+                        return np.zeros((self.ngridpts,) * (2 * order), dtype=float)
+                    raise KeyError("Missing dipole integral dataset: %s" % key)
+                tensor = _detect_and_unpack_dataset(f[key][()], order, self.ngridpts)
                 if canonical_indices == tuple(indices):
                     return tensor
                 inverse_perm = tuple(np.argsort(perm))
@@ -680,21 +820,11 @@ class Molecule():
                 return np.transpose(tensor, axes)
 
             for n in range(self.Order):
-                if n == 0:
-                    self.dip_ints[n] = np.empty((3, self.Nm), dtype = object)
-                    for x in range(3):
-                        for i in range(self.Nm):
-                            self.dip_ints[n][x, i] = f["dip_ints/%d/%s/%d" % (n + 1, cart_coord[x], i + 1)][()]
-                else:
-                    order = n + 1
-                    self.dip_ints[n] = np.empty((3,) + (self.Nm,) * order, dtype = object)
-                    for x in range(3):
-                        for indices in product(range(self.Nm), repeat = order):
-                            if storage == "canonical_hermitian_packed":
-                                self.dip_ints[n][(x,) + indices] = read_dipole_integral(order, x, indices)
-                            else:
-                                name = "_".join(str(i + 1) for i in indices)
-                                self.dip_ints[n][(x,) + indices] = f["dip_ints/%d/%s/%s" % (order, cart_coord[x], name)][()]
+                order = n + 1
+                self.dip_ints[n] = np.empty((3,) + (self.Nm,) * order, dtype = object)
+                for x in range(3):
+                    for indices in product(range(self.Nm), repeat = order):
+                        self.dip_ints[n][(x,) + indices] = read_dipole_integral(order, x, indices)
 
     def ReadIntegralsAsArrays(self, IntsFile = None):
         print("Reading integrals...", flush = True)
@@ -706,22 +836,17 @@ class Molecule():
 
         with h5py.File(IntsFile, "r") as f:
             for n in range(MaxOrder):
-                print("...of order %d" % (n + 1), flush = True)
-                if n == 0:
-                    self.ints[n] = np.empty((self.Nm, self.ngridpts, self.ngridpts), dtype = float)
-                    for i in range(self.Nm):
-                        self.ints[n][i] = f["ints/%d/%d" % (n + 1, i + 1)][()]
-                else:
-                    order = n + 1
-                    combo_count = math.comb(self.Nm + order - 1, order)
-                    packed_size = _nmode_packed_size(order, self.ngridpts)
-                    self.ints[n] = np.empty((combo_count, packed_size), dtype = float)
-                    for indices in combinations_with_replacement(range(self.Nm), order):
-                        dataset = f["ints/%d/%s" % (order, "_".join(str(i + 1) for i in indices))][()]
-                        packed = np.asarray(dataset)
-                        if packed.ndim != 1:
-                            packed = _pack_nmode_integral(packed)
-                        self.ints[n][_nmode_mode_index(indices)] = packed
+                order = n + 1
+                print("...of order %d" % order, flush = True)
+                combo_count = _nmode_mode_count(self.Nm, order)
+                packed_size = _nmode_packed_size(order, self.ngridpts)
+                if combo_count == 0:
+                    self.ints[n] = np.zeros((0,), dtype = float)
+                    continue
+                self.ints[n] = np.empty((combo_count, packed_size), dtype = float)
+                for indices in combinations(range(self.Nm), order):
+                    dataset = f["ints/%d/%s" % (order, "_".join(str(i + 1) for i in indices))][()]
+                    self.ints[n][_nmode_mode_index(indices)] = _detect_and_pack_dataset(dataset, order, self.ngridpts)
     
             if self.use_onemode_states:
                 self.onemode_eig = []
@@ -737,38 +862,18 @@ class Molecule():
         cart_coord = ['x', 'y', 'z']
 
         with h5py.File(IntsFile, "r") as f:
-            storage = f["dip_ints"].attrs.get("storage", "")
-
-            def read_dipole_integral(order, x, indices):
-                perm = tuple(np.argsort(indices, kind='stable'))
-                canonical_indices = tuple(indices[i] for i in perm)
-                dataset = f["dip_ints/%d/%s/%s" % (order, cart_coord[x], "_".join(str(i + 1) for i in canonical_indices))][()]
-                if np.asarray(dataset).ndim == 1:
-                    tensor = _unpack_nmode_integral(np.asarray(dataset), order, self.ngridpts)
-                else:
-                    tensor = np.asarray(dataset)
-                if canonical_indices == tuple(indices):
-                    return tensor
-                inverse_perm = tuple(np.argsort(perm))
-                axes = inverse_perm + tuple(i + order for i in inverse_perm)
-                return np.transpose(tensor, axes)
-
             for n in range(self.Order):
-                if n == 0:
-                    self.dip_ints[n] = np.empty((3, self.Nm, self.ngridpts, self.ngridpts), dtype = float)
-                    for x in range(3):
-                        for i in range(self.Nm):
-                            self.dip_ints[n][x, i] = f["dip_ints/%d/%s/%d" % (n + 1, cart_coord[x], i + 1)][()]
-                else:
-                    order = n + 1
-                    self.dip_ints[n] = np.empty((3,) + (self.Nm,) * order + (self.ngridpts,) * (2 * order), dtype = float)
-                    for x in range(3):
-                        for indices in product(range(self.Nm), repeat = order):
-                            if storage == "canonical_hermitian_packed":
-                                self.dip_ints[n][(x,) + indices] = read_dipole_integral(order, x, indices)
-                            else:
-                                name = "_".join(str(i + 1) for i in indices)
-                                self.dip_ints[n][(x,) + indices] = f["dip_ints/%d/%s/%s" % (order, cart_coord[x], name)][()]
+                order = n + 1
+                combo_count = _nmode_mode_count(self.Nm, order)
+                packed_size = _nmode_packed_size(order, self.ngridpts)
+                if combo_count == 0:
+                    self.dip_ints[n] = np.zeros((3, 0), dtype = float)
+                    continue
+                self.dip_ints[n] = np.empty((3, combo_count, packed_size), dtype = float)
+                for x in range(3):
+                    for indices in combinations(range(self.Nm), order):
+                        key = "dip_ints/%d/%s/%s" % (order, cart_coord[x], "_".join(str(i + 1) for i in indices))
+                        self.dip_ints[n][x, _nmode_mode_index(indices)] = _detect_and_pack_dataset(f[key][()], order, self.ngridpts)
 
     def ReadInvInertia(self, IntsFile = None):
         if IntsFile is None:
@@ -809,61 +914,69 @@ class Molecule():
     def ZeroCoupling(self, FreqTol = 1000, NCutoff = 0):
         LowFreqModes = np.where(self.Frequencies < FreqTol)[0]
         HighFreqModes = np.where(self.Frequencies > FreqTol)[0]
+        is_packed = _is_packed_nmode_array(self.ints[1], self.Nm, 2, self.ngridpts)
         for i in LowFreqModes:
             for j in HighFreqModes:
-                '''
-                D = np.diagonal(np.diagonal(np.diagonal(self.ints[1][i, j])))
-                self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
-                self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
-                np.fill_diagonal(self.ints[1][i, j], D)
-                '''
-                for n in range(self.ints[1][i, j].shape[0]):
-                    for m in range(self.ints[1][i, j].shape[3]):
-                        '''
-                        self.ints[1][i, j][n, :, :, m] = np.zeros_like(self.ints[1][i, j][n, :, :, m])
-                        self.ints[1][j, i][n, :, :, m] = np.zeros_like(self.ints[1][j, i][n, :, :, m])
-                        self.ints[1][i, j][:, n, m, :] = np.zeros_like(self.ints[1][i, j][:, n, m, :])
-                        self.ints[1][j, i][:, n, m, :] = np.zeros_like(self.ints[1][j, i][:, n, m, :])
-                        '''
-                        self.ints[1][i, j][n, :, :, m] *= np.tri(self.ints[1][i, j].shape[1], k = NCutoff)
-                        self.ints[1][i, j][n, :, :, m] *= np.tri(self.ints[1][i, j].shape[1], k = NCutoff).T
-                        self.ints[1][j, i][n, :, :, m] *= np.tri(self.ints[1][j, i].shape[1], k = NCutoff)
-                        self.ints[1][j, i][n, :, :, m] *= np.tri(self.ints[1][j, i].shape[1], k = NCutoff).T
-                        self.ints[1][i, j][:, n, m, :] *= np.tri(self.ints[1][i, j].shape[1], k = NCutoff)
-                        self.ints[1][i, j][:, n, m, :] *= np.tri(self.ints[1][i, j].shape[1], k = NCutoff).T
-                        self.ints[1][j, i][:, n, m, :] *= np.tri(self.ints[1][j, i].shape[1], k = NCutoff)
-                        self.ints[1][j, i][:, n, m, :] *= np.tri(self.ints[1][j, i].shape[1], k = NCutoff).T
+                pair = (int(i), int(j)) if i < j else (int(j), int(i))
+                if pair[0] == pair[1]:
+                    continue
+                if is_packed:
+                    tensor = self.get_integral_tensor(2, pair).copy()
+                else:
+                    tensor = self.ints[1][pair]
+                for n in range(tensor.shape[0]):
+                    for m in range(tensor.shape[3]):
+                        tensor[n, :, :, m] *= np.tri(tensor.shape[1], k = NCutoff)
+                        tensor[n, :, :, m] *= np.tri(tensor.shape[1], k = NCutoff).T
+                        tensor[:, n, m, :] *= np.tri(tensor.shape[1], k = NCutoff)
+                        tensor[:, n, m, :] *= np.tri(tensor.shape[1], k = NCutoff).T
+                if is_packed:
+                    self.ints[1][_nmode_mode_index(pair)] = _pack_nmode_integral(tensor)
+                else:
+                    self.ints[1][pair] = tensor
+                    self.ints[1][pair[1], pair[0]] = tensor.transpose(1, 0, 3, 2)
 
     def ZeroCoupling2(self, FreqTol1 = 1200, FreqTol2 = 2000):
         LowFreqModes = np.where(self.Frequencies < FreqTol1)[0]
         MidFreqModes = np.where((self.Frequencies > FreqTol1) & (self.Frequencies < FreqTol2))[0]
         HighFreqModes = np.where(self.Frequencies > FreqTol2)[0]
+        is_packed = _is_packed_nmode_array(self.ints[1], self.Nm, 2, self.ngridpts)
+
+        def zero_pair(i, j):
+            if i == j:
+                return
+            pair = (int(i), int(j)) if i < j else (int(j), int(i))
+            if is_packed:
+                self.ints[1][_nmode_mode_index(pair)] = 0.0
+            else:
+                self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
+                self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
+
         for i in LowFreqModes:
             for j in HighFreqModes:
-                if i != j:
-                    self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
-                    self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
+                zero_pair(i, j)
         for i in MidFreqModes:
             for j in HighFreqModes:
-                if i != j:
-                    self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
-                    self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
+                zero_pair(i, j)
         for i in LowFreqModes:
             for j in MidFreqModes:
-                if i != j:
-                    self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
-                    self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
+                zero_pair(i, j)
     
     def ZeroDivergentCoupling(self, FreqTol = 1000):
         Divergent3Modes = self.FindDivergent3Modes()
         LowFreqModes = np.where(self.Frequencies < FreqTol)[0]
         HighFreqModes = np.where(self.Frequencies > FreqTol)[0]
+        is_packed = _is_packed_nmode_array(self.ints[1], self.Nm, 2, self.ngridpts)
         for i in LowFreqModes:
             for j in HighFreqModes:
                 for Triplet in Divergent3Modes:
-                    if i in Triplet and j in Triplet:
-                        self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
-                        self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
+                    if i in Triplet and j in Triplet and i != j:
+                        pair = (int(i), int(j)) if i < j else (int(j), int(i))
+                        if is_packed:
+                            self.ints[1][_nmode_mode_index(pair)] = 0.0
+                        else:
+                            self.ints[1][i, j] = np.zeros_like(self.ints[1][i, j])
+                            self.ints[1][j, i] = np.zeros_like(self.ints[1][j, i])
                         break
 
     def ScanPES(self, Modes, Range = None, PlottedModes = None, NPoints = 10, SavePES = None):
@@ -1532,188 +1645,70 @@ class NModePotential():
             gridpts, coeff = self.get_heg(ngridpts, optimized, ngridpts0)
 
         nmodes = self.nm.nmodes
-        if modes is None:
-            if nmode == 1:
-                ints = np.empty(nmodes, dtype=object)
-                for i in range(nmodes):
-                    if self.nm.mol.doSaveIntsOTF:
-                        intotf_name = "ints1_" + str(i) + ".h5"
-                        if os.path.exists(intotf_name):
-                            continue
-                    vgrid = np.array([self.nm.potential_1mode(i,qi) for qi in gridpts[i]]) # this should be vectorized
-                    vi = np.dot(coeff[i], np.dot(np.diag(vgrid), coeff[i].T))
-                    if self.nm.mol.doSaveIntsOTF:
-                        intotf_name = "ints1_" + str(i) + ".h5"
-                        with h5py.File(intotf_name, "w") as f:
-                            f.create_dataset("ints", data = vi * constants.AU_TO_INVCM)
-                    else:
-                        ints[i] = vi * constants.AU_TO_INVCM
-            elif nmode == 2:
-                ints = np.empty((nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    Ci = coeff[i].T @ onemode_coeff[i]
-                    for j in range(i, nmodes):
-                        if self.nm.mol.doSaveIntsOTF:
-                            intotf_name = "ints2_" + str(i) + "_" + str(j) + ".h5"
-                            if os.path.exists(intotf_name):
-                                continue
-                        Cj = coeff[j].T @ onemode_coeff[j]
-                        vgrid = np.array([[self.nm.potential_2mode(i,j,qi,qj) for qj in gridpts[j]] for qi in gridpts[i]]) # this should be vectorized
-                        vij = np.einsum('gp,hq,gh,gr,hs->pqrs', Ci, Cj, vgrid, Ci, Cj, optimize=True)
-                        if self.nm.mol.doSaveIntsOTF:
-                            intotf_name = "ints2_" + str(i) + "_" + str(j) + ".h5"
-                            with h5py.File(intotf_name, "w") as f:
-                                f.create_dataset("ints", data = vij * constants.AU_TO_INVCM)    
-                        else:
-                            ints[i, j] = vij * constants.AU_TO_INVCM
-                            if i != j:
-                                ints[j, i] = vij.transpose(1, 0, 3, 2) * constants.AU_TO_INVCM
+        npts = ngridpts[0]
+        if any(n != npts for n in ngridpts):
+            raise ValueError("Compact n-mode storage currently requires uniform ngridpts across modes, got %s" % (ngridpts,))
+        combo_count = _nmode_mode_count(nmodes, nmode)
+        packed_size = _nmode_packed_size(nmode, npts)
+        if combo_count == 0:
+            return np.zeros((0,), dtype=float)
 
-            elif nmode == 3:
-                ints = np.empty((nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    Ci = coeff[i].T @ onemode_coeff[i]
-                    for j in range(i, nmodes):
-                        Cj = coeff[j].T @ onemode_coeff[j]
-                        for k in range(j, nmodes):
-                            if self.nm.mol.doSaveIntsOTF:
-                                intotf_name = "ints3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                                if os.path.exists(intotf_name):
-                                    continue
-                            Ck = coeff[k].T @ onemode_coeff[k]
-                            vgrid = np.array([[[self.nm.potential_3mode(i,j,k,qi,qj,qk) for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                            vijk = np.einsum('gp,hq,fr,ghf,gs,ht,fu->pqrstu', Ci, Cj, Ck, vgrid, Ci, Cj, Ck, optimize=True)
-                            if self.nm.mol.doSaveIntsOTF:
-                                intotf_name = "ints3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                                with h5py.File(intotf_name, "w") as f:
-                                    f.create_dataset("ints", data = vijk * constants.AU_TO_INVCM)
-                            else:   
-                                ints[i, j, k] = vijk * constants.AU_TO_INVCM
-                                ints[j, i, k] = vijk.transpose(1, 0, 2, 4, 3, 5) * constants.AU_TO_INVCM
-                                ints[i, k, j] = vijk.transpose(0, 2, 1, 3, 5, 4) * constants.AU_TO_INVCM
-                                ints[j, k, i] = vijk.transpose(1, 2, 0, 4, 5, 3) * constants.AU_TO_INVCM
-                                ints[k, i, j] = vijk.transpose(2, 0, 1, 5, 3, 4) * constants.AU_TO_INVCM
-                                ints[k, j, i] = vijk.transpose(2, 1, 0, 5, 4, 3) * constants.AU_TO_INVCM
-
-            elif nmode == 4:
-                ints = np.empty((nmodes,nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    Ci = coeff[i].T @ onemode_coeff[i]
-                    for j in range(i, nmodes):
-                        Cj = coeff[j].T @ onemode_coeff[j]
-                        for k in range(j, nmodes):
-                            Ck = coeff[k].T @ onemode_coeff[k]
-                            for l in range(k, nmodes):
-                                if self.nm.mol.doSaveIntsOTF:
-                                    intotf_name = "ints4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                    if os.path.exists(intotf_name):
-                                        continue
-                                Cl = coeff[l].T @ onemode_coeff[l]
-                                vgrid = np.array([[[[self.nm.potential_4mode(i,j,k,l,qi,qj,qk,ql) for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                                vijkl = np.einsum('gp,hq,fr,es,ghfe,gt,hu,fv,ew->pqrstuvw', Ci, Cj, Ck, Cl, vgrid, Ci, Cj, Ck, Cl, optimize=True)
-                                if self.nm.mol.doSaveIntsOTF:
-                                    intotf_name = "ints4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                    with h5py.File(intotf_name, "w") as f:
-                                        f.create_dataset("ints", data = vijkl * constants.AU_TO_INVCM)
-                                else:
-                                    Is = list(permutations([i, j, k, l]))
-                                    Js = list(permutations([0, 1, 2, 3]))
-                                    for I in range(len(Is)):
-                                        ints[Is[I]] = vijkl.transpose(Js[I] + tuple(np.array(Js[I]) + 4)) * constants.AU_TO_INVCM
-            elif nmode == 5:
-                ints = np.empty((nmodes,nmodes,nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    Ci = coeff[i].T @ onemode_coeff[i]
-                    for j in range(i, nmodes):
-                        Cj = coeff[j].T @ onemode_coeff[j]
-                        for k in range(j, nmodes):
-                            Ck = coeff[k].T @ onemode_coeff[k]
-                            for l in range(k, nmodes):
-                                Cl = coeff[l].T @ onemode_coeff[l]
-                                for m in range(l, nmodes):
-                                    if self.nm.mol.doSaveIntsOTF:
-                                        intotf_name = "ints5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                        if os.path.exists(intotf_name):
-                                            continue
-                                    Cm = coeff[m].T @ onemode_coeff[m]
-                                    vgrid = np.array([[[[[self.nm.potential_5mode(i,j,k,l,m,qi,qj,qk,ql,qm) for qm in gridpts[m]] for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                                    vijklm = np.einsum('gp,hq,fr,es,dt,ghfed,gu,hv,fw,ex,dy->pqrstuvwxy', Ci, Cj, Ck, Cl, Cm, vgrid, Ci, Cj, Ck, Cl, Cm, optimize=True)
-                                    if self.nm.mol.doSaveIntsOTF:
-                                        intotf_name = "ints5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                        with h5py.File(intotf_name, "w") as f:
-                                            f.create_dataset("ints", data = vijklm * constants.AU_TO_INVCM)
-                                    else:
-                                        Is = list(permutations([i, j, k, l, m]))
-                                        Js = list(permutations([0, 1, 2, 3, 4]))
-                                        for I in range(len(Is)):
-                                            ints[Is[I]] = vijklm.transpose(Js[I] + tuple(np.array(Js[I]) + 5)) * constants.AU_TO_INVCM
+        ints = np.zeros((combo_count, packed_size), dtype=float)
+        if onemode_coeff is not None and len(onemode_coeff) > 0:
+            c_mats = [coeff[m].T @ onemode_coeff[m] for m in range(nmodes)]
         else:
-            if nmode == 3:
-                ints = np.empty((nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    Ci = coeff[i].T @ onemode_coeff[i]
-                    for j in range(i, nmodes):
-                        Cj = coeff[j].T @ onemode_coeff[j]
-                        for k in range(j, nmodes):
-                            Ck = coeff[k].T @ onemode_coeff[k]
-                            if (i, j, k) in modes:
-                                vgrid = np.array([[[self.nm.potential_3mode(i,j,k,qi,qj,qk) for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                                vijk = np.einsum('gp,hq,fr,ghf,gs,ht,fu->pqrstu', Ci, Cj, Ck, vgrid, Ci, Cj, Ck, optimize=True)
-                                ints[i, j, k] = vijk * constants.AU_TO_INVCM
-                                ints[j, i, k] = vijk * constants.AU_TO_INVCM
-                                ints[i, k, j] = vijk * constants.AU_TO_INVCM
-                                ints[k, i, j] = vijk * constants.AU_TO_INVCM
-                                ints[j, k, i] = vijk * constants.AU_TO_INVCM
-                                ints[k, j, i] = vijk * constants.AU_TO_INVCM
-                            else:
-                                ints[i, j, k] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                                ints[j, i, k] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                                ints[i, k, j] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                                ints[k, i, j] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                                ints[j, k, i] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                                ints[k, j, i] = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
+            c_mats = [coeff[m].T for m in range(nmodes)]
+
+        canonical_filter = None
+        if modes is not None:
+            canonical_filter = {tuple(sorted(m)) for m in modes if len(set(m)) == nmode}
+
+        for indices in combinations(range(nmodes), nmode):
+            if canonical_filter is not None and indices not in canonical_filter:
+                continue
+            mode_idx = _nmode_mode_index(indices)
+            intotf_name = "ints%d_%s.h5" % (nmode, "_".join(str(m) for m in indices))
+            if self.nm.mol.doSaveIntsOTF and os.path.exists(intotf_name):
+                continue
+
+            if nmode == 1:
+                i = indices[0]
+                vgrid = np.array([self.nm.potential_1mode(i, qi) for qi in gridpts[i]])
+                tensor = np.dot(coeff[i], np.dot(np.diag(vgrid), coeff[i].T)) * constants.AU_TO_INVCM
+            elif nmode == 2:
+                i, j = indices
+                vgrid = np.array([[self.nm.potential_2mode(i, j, qi, qj) for qj in gridpts[j]] for qi in gridpts[i]])
+                tensor = np.einsum('gp,hq,gh,gr,hs->pqrs', c_mats[i], c_mats[j], vgrid, c_mats[i], c_mats[j], optimize=True) * constants.AU_TO_INVCM
+            elif nmode == 3:
+                i, j, k = indices
+                vgrid = np.array([[[self.nm.potential_3mode(i, j, k, qi, qj, qk) for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensor = np.einsum('gp,hq,fr,ghf,gs,ht,fu->pqrstu', c_mats[i], c_mats[j], c_mats[k], vgrid, c_mats[i], c_mats[j], c_mats[k], optimize=True) * constants.AU_TO_INVCM
+            elif nmode == 4:
+                i, j, k, l = indices
+                vgrid = np.array([[[[self.nm.potential_4mode(i, j, k, l, qi, qj, qk, ql) for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensor = np.einsum('gp,hq,fr,es,ghfe,gt,hu,fv,ew->pqrstuvw', c_mats[i], c_mats[j], c_mats[k], c_mats[l], vgrid, c_mats[i], c_mats[j], c_mats[k], c_mats[l], optimize=True) * constants.AU_TO_INVCM
+            elif nmode == 5:
+                i, j, k, l, m = indices
+                vgrid = np.array([[[[[self.nm.potential_5mode(i, j, k, l, m, qi, qj, qk, ql, qm) for qm in gridpts[m]] for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensor = np.einsum('gp,hq,fr,es,dt,ghfed,gu,hv,fw,ex,dy->pqrstuvwxy', c_mats[i], c_mats[j], c_mats[k], c_mats[l], c_mats[m], vgrid, c_mats[i], c_mats[j], c_mats[k], c_mats[l], c_mats[m], optimize=True) * constants.AU_TO_INVCM
+            else:
+                raise ValueError("Unsupported n-mode order: %d" % nmode)
+
+            packed = _pack_nmode_integral(tensor)
+            if self.nm.mol.doSaveIntsOTF:
+                with h5py.File(intotf_name, "w") as f:
+                    dset = f.create_dataset("ints", data = packed)
+                    dset.attrs["storage"] = NMODE_STORAGE_FORMAT
+            else:
+                ints[mode_idx] = packed
 
         if self.nm.mol.doSaveIntsOTF:
-            if nmode == 1:
-                ints = np.empty(nmodes, dtype=object)
-                for i in range(nmodes):
-                    intotf_name = "ints1_" + str(i) + ".h5"
-                    with h5py.File(intotf_name, "r") as f:
-                        ints[i] = f["ints"][:]
-            elif nmode == 2:
-                ints = np.empty((nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        intotf_name = "ints2_" + str(i) + "_" + str(j) + ".h5"
-                        with h5py.File(intotf_name, "r") as f:
-                            ints[i, j] = f["ints"][:]
-            elif nmode == 3:
-                ints = np.empty((nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            intotf_name = "ints3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                            with h5py.File(intotf_name, "r") as f:
-                                ints[i, j, k] = f["ints"][:]
-            elif nmode == 4:
-                ints = np.empty((nmodes,nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            for l in range(k, nmodes):
-                                intotf_name = "ints4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                with h5py.File(intotf_name, "r") as f:
-                                    ints[i, j, k, l] = f["ints"][:]
-            elif nmode == 5:
-                ints = np.empty((nmodes,nmodes,nmodes,nmodes,nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            for l in range(k, nmodes):
-                                for m in range(l, nmodes):
-                                    intotf_name = "ints5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                    with h5py.File(intotf_name, "r") as f:
-                                        ints[i, j, k, l, m] = f["ints"][:]
+            for indices in combinations(range(nmodes), nmode):
+                if canonical_filter is not None and indices not in canonical_filter:
+                    continue
+                intotf_name = "ints%d_%s.h5" % (nmode, "_".join(str(m) for m in indices))
+                with h5py.File(intotf_name, "r") as f:
+                    ints[_nmode_mode_index(indices)] = _detect_and_pack_dataset(f["ints"][:], nmode, npts)
         return ints
 
     def get_dipole_ints(self, nmode, ngridpts=None, optimized=False, ngridpts0=None, onemode_coeff = None, usePyPotDip = False):
@@ -1740,244 +1735,63 @@ class NModePotential():
             gridpts, coeff = self.get_heg(ngridpts, optimized, ngridpts0)
 
         nmodes = self.nm.nmodes
-        if nmode == 1:
-            ints = np.empty((3, nmodes), dtype=object)
-            if usePyPotDip:
-                ints = np.empty((4, nmodes), dtype=object)
-            for i in range(nmodes):
-                if self.nm.mol.doSaveIntsOTF:
-                    intotf_name = "dips1_" + str(i) + ".h5"
-                    if os.path.exists(intotf_name):
-                        continue
-                vgrid = np.array([self.nm.dipole_1mode(i,qi) for qi in gridpts[i]]) # this should be vectorized
-                Ci = coeff[i].T @ onemode_coeff[i]
-                vi = np.einsum('gp,gx,gq->xpq', Ci, vgrid, Ci, optimize=True)
-                if self.nm.mol.doSaveIntsOTF:
-                    intotf_name = "dips1_" + str(i) + ".h5"
-                    with h5py.File(intotf_name, "w") as f:
-                        f.create_dataset("dips", data = vi)
-                else:
-                    ints[0, i] = vi[0]
-                    ints[1, i] = vi[1]
-                    ints[2, i] = vi[2]
-                    if usePyPotDip:
-                        ints[3, i] = vi[3]
-        elif nmode == 2:
-            ints = np.empty((3, nmodes, nmodes), dtype=object)
-            if usePyPotDip:
-                ints = np.empty((4, nmodes, nmodes), dtype=object)
-            for i in range(nmodes):
-                Ci = coeff[i].T @ onemode_coeff[i]
-                for j in range(i, nmodes):
-                    if self.nm.mol.doSaveIntsOTF:
-                        intotf_name = "dips2_" + str(i) + "_" + str(j) + ".h5"
-                        if os.path.exists(intotf_name):
-                            continue
-                    Cj = coeff[j].T @ onemode_coeff[j]
-                    vgrid = np.array([[self.nm.dipole_2mode(i,j,qi,qj) for qj in gridpts[j]] for qi in gridpts[i]]) # this should be vectorized
-                    vij = np.einsum('gp,hq,ghx,gr,hs->xpqrs', Ci, Cj, vgrid, Ci, Cj, optimize=True)
-                    if self.nm.mol.doSaveIntsOTF:
-                        intotf_name = "dips2_" + str(i) + "_" + str(j) + ".h5"
-                        with h5py.File(intotf_name, "w") as f:
-                            f.create_dataset("dips", data = vij)
-                    else:
-                        ints[0, i, j] = vij[0]
-                        ints[1, i, j] = vij[1]
-                        ints[2, i, j] = vij[2]
-                        if i != j:
-                            ints[0, j, i] = vij[0].transpose(1, 0, 3, 2)
-                            ints[1, j, i] = vij[1].transpose(1, 0, 3, 2)
-                            ints[2, j, i] = vij[2].transpose(1, 0, 3, 2)
-                        if usePyPotDip:
-                            ints[3, i, j] = vij[3]
-                            if i != j:
-                                ints[3, j, i] = vij[3].transpose(1, 0, 3, 2)
+        npts = ngridpts[0]
+        if any(n != npts for n in ngridpts):
+            raise ValueError("Compact n-mode dipole storage currently requires uniform ngridpts across modes, got %s" % (ngridpts,))
+        ncart = 4 if usePyPotDip else 3
+        combo_count = _nmode_mode_count(nmodes, nmode)
+        packed_size = _nmode_packed_size(nmode, npts)
+        if combo_count == 0:
+            return np.zeros((ncart, 0), dtype=float)
 
-        elif nmode == 3:
-            ints = np.empty((3, nmodes, nmodes, nmodes), dtype=object)
-            if usePyPotDip:
-                ints = np.empty((4, nmodes, nmodes, nmodes), dtype=object)
-            for i in range(nmodes):
-                Ci = coeff[i].T @ onemode_coeff[i]
-                for j in range(i, nmodes):
-                    Cj = coeff[j].T @ onemode_coeff[j]
-                    for k in range(j, nmodes):
-                        if self.nm.mol.doSaveIntsOTF:
-                            intotf_name = "dips3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                            if os.path.exists(intotf_name):
-                                continue
-                        Ck = coeff[k].T @ onemode_coeff[k]
-                        vgrid = np.array([[[self.nm.dipole_3mode(i,j,k,qi,qj,qk) for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                        vijk = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[i], ngridpts[j], ngridpts[k]))
-                        vijk = np.einsum('gp,hq,fr,ghfx,gs,ht,fu->xpqrstu', Ci, Cj, Ck, vgrid, Ci, Cj, Ck, optimize=True)
-                        if self.nm.mol.doSaveIntsOTF:
-                            intotf_name = "dips3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                            with h5py.File(intotf_name, "w") as f:
-                                f.create_dataset("dips", data = vijk)
-                        else:
-                            ints[0, i, j, k] = vijk[0]
-                            ints[1, i, j, k] = vijk[1]
-                            ints[2, i, j, k] = vijk[2]
-                            ints[0, j, i, k] = vijk[0].transpose(1, 0, 2, 4, 3, 5)
-                            ints[1, j, i, k] = vijk[1].transpose(1, 0, 2, 4, 3, 5)
-                            ints[2, j, i, k] = vijk[2].transpose(1, 0, 2, 4, 3, 5)
-                            ints[0, i, k, j] = vijk[0].transpose(0, 2, 1, 3, 5, 4)
-                            ints[1, i, k, j] = vijk[1].transpose(0, 2, 1, 3, 5, 4)
-                            ints[2, i, k, j] = vijk[2].transpose(0, 2, 1, 3, 5, 4)
-                            ints[0, k, i, j] = vijk[0].transpose(2, 0, 1, 5, 3, 4)
-                            ints[1, k, i, j] = vijk[1].transpose(2, 0, 1, 5, 3, 4)
-                            ints[2, k, i, j] = vijk[2].transpose(2, 0, 1, 5, 3, 4)
-                            ints[0, j, k, i] = vijk[0].transpose(1, 2, 0, 4, 5, 3)
-                            ints[1, j, k, i] = vijk[1].transpose(1, 2, 0, 4, 5, 3)
-                            ints[2, j, k, i] = vijk[2].transpose(1, 2, 0, 4, 5, 3)
-                            ints[0, k, j, i] = vijk[0].transpose(2, 1, 0, 5, 4, 3)
-                            ints[1, k, j, i] = vijk[1].transpose(2, 1, 0, 5, 4, 3)
-                            ints[2, k, j, i] = vijk[2].transpose(2, 1, 0, 5, 4, 3)
-                            if usePyPotDip:
-                                ints[3, i, j, k] = vijk[3]
-                                ints[3, j, i, k] = vijk[3].transpose(1, 0, 2, 4, 3, 5)
-                                ints[3, i, k, j] = vijk[3].transpose(0, 2, 1, 3, 5, 4)
-                                ints[3, k, i, j] = vijk[3].transpose(2, 0, 1, 5, 3, 4)
-                                ints[3, j, k, i] = vijk[3].transpose(1, 2, 0, 4, 5, 3)
-                                ints[3, k, j, i] = vijk[3].transpose(2, 1, 0, 5, 4, 3)
+        ints = np.zeros((ncart, combo_count, packed_size), dtype=float)
+        c_mats = [coeff[m].T @ onemode_coeff[m] for m in range(nmodes)]
 
-        elif nmode == 4:
-            ints = np.empty((3, nmodes, nmodes, nmodes, nmodes), dtype=object)
-            if usePyPotDip:
-                ints = np.empty((4, nmodes, nmodes, nmodes, nmodes), dtype=object)
-            for i in range(nmodes):
-                Ci = coeff[i].T @ onemode_coeff[i]
-                for j in range(i, nmodes):
-                    Cj = coeff[j].T @ onemode_coeff[j]
-                    for k in range(j, nmodes):
-                        Ck = coeff[k].T @ onemode_coeff[k]
-                        for l in range(k, nmodes):
-                            if self.nm.mol.doSaveIntsOTF:
-                                intotf_name = "dips4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                if os.path.exists(intotf_name):
-                                    continue
-                            Cl = coeff[l].T @ onemode_coeff[l]
-                            vgrid = np.array([[[[self.nm.dipole_4mode(i,j,k,l,qi,qj,qk,ql) for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                            vijkl = np.zeros((ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[l], ngridpts[i], ngridpts[j], ngridpts[k], ngridpts[l]))
-                            vijkl = np.einsum('gp,hq,fr,es,ghfex,gt,hu,fv,ew->xpqrstuvw', Ci, Cj, Ck, Cl, vgrid, Ci, Cj, Ck, Cl, optimize=True)
-                            if self.nm.mol.doSaveIntsOTF:
-                                intotf_name = "dips4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                with h5py.File(intotf_name, "w") as f:
-                                    f.create_dataset("dips", data = vijkl)
-                            else:
-                                Is = list(permutations([i, j, k, l]))
-                                Js = list(permutations([0, 1, 2, 3]))
-                                ncart = 3
-                                if usePyPotDip:
-                                    ncart = 4
-                                for x in range(ncart):
-                                    for I in range(len(Is)):
-                                        ints[x][Is[I]] = vijkl.transpose(Js[I] + tuple(np.array(Js[I]) + 4))
-        elif nmode == 5:
-            ints = np.empty((3, nmodes, nmodes, nmodes, nmodes, nmodes), dtype=object)
-            if usePyPotDip:
-                ints = np.empty((4, nmodes, nmodes, nmodes, nmodes, nmodes), dtype=object)
-            for i in range(nmodes):
-                Ci = coeff[i].T @ onemode_coeff[i]
-                for j in range(i, nmodes):
-                    Cj = coeff[j].T @ onemode_coeff[j]
-                    for k in range(j, nmodes):
-                        Ck = coeff[k].T @ onemode_coeff[k]
-                        for l in range(k, nmodes):
-                            Cl = coeff[l].T @ onemode_coeff[l]
-                            for m in range(l, nmodes):
-                                if self.nm.mol.doSaveIntsOTF:
-                                    intotf_name = "dips5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                    if os.path.exists(intotf_name):
-                                        continue
-                                Cm = coeff[m].T @ onemode_coeff[m]
-                                vgrid = np.array([[[[[self.nm.dipole_5mode(i,j,k,l,m,qi,qj,qk,ql,qm) for qm in gridpts[m]] for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
-                                vijklm = np.einsum('gp,hq,fr,es,dt,ghfedx,gu,hv,fw,ey,dz->xpqrstuvwyz', Ci, Cj, Ck, Cl, Cm, vgrid, Ci, Cj, Ck, Cl, Cm, optimize=True)
-                                if self.nm.mol.doSaveIntsOTF:
-                                    intotf_name = "dips5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                    with h5py.File(intotf_name, "w") as f:
-                                        f.create_dataset("dips", data = vijklm)
-                                else:
-                                    Is = list(permutations([i, j, k, l, m]))
-                                    Js = list(permutations([0, 1, 2, 3, 4]))
-                                    ncart = 3
-                                    if usePyPotDip:
-                                        ncart = 4
-                                    for x in range(ncart):
-                                        for I in range(len(Is)):
-                                            ints[x][Is[I]] = vijklm.transpose(Js[I] + tuple(np.array(Js[I]) + 5))
+        for indices in combinations(range(nmodes), nmode):
+            mode_idx = _nmode_mode_index(indices)
+            intotf_name = "dips%d_%s.h5" % (nmode, "_".join(str(m) for m in indices))
+            if self.nm.mol.doSaveIntsOTF and os.path.exists(intotf_name):
+                continue
+
+            if nmode == 1:
+                i = indices[0]
+                vgrid = np.array([self.nm.dipole_1mode(i, qi) for qi in gridpts[i]])
+                tensors = np.einsum('gp,gx,gq->xpq', c_mats[i], vgrid, c_mats[i], optimize=True)
+            elif nmode == 2:
+                i, j = indices
+                vgrid = np.array([[self.nm.dipole_2mode(i, j, qi, qj) for qj in gridpts[j]] for qi in gridpts[i]])
+                tensors = np.einsum('gp,hq,ghx,gr,hs->xpqrs', c_mats[i], c_mats[j], vgrid, c_mats[i], c_mats[j], optimize=True)
+            elif nmode == 3:
+                i, j, k = indices
+                vgrid = np.array([[[self.nm.dipole_3mode(i, j, k, qi, qj, qk) for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensors = np.einsum('gp,hq,fr,ghfx,gs,ht,fu->xpqrstu', c_mats[i], c_mats[j], c_mats[k], vgrid, c_mats[i], c_mats[j], c_mats[k], optimize=True)
+            elif nmode == 4:
+                i, j, k, l = indices
+                vgrid = np.array([[[[self.nm.dipole_4mode(i, j, k, l, qi, qj, qk, ql) for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensors = np.einsum('gp,hq,fr,es,ghfex,gt,hu,fv,ew->xpqrstuvw', c_mats[i], c_mats[j], c_mats[k], c_mats[l], vgrid, c_mats[i], c_mats[j], c_mats[k], c_mats[l], optimize=True)
+            elif nmode == 5:
+                i, j, k, l, m = indices
+                vgrid = np.array([[[[[self.nm.dipole_5mode(i, j, k, l, m, qi, qj, qk, ql, qm) for qm in gridpts[m]] for ql in gridpts[l]] for qk in gridpts[k]] for qj in gridpts[j]] for qi in gridpts[i]])
+                tensors = np.einsum('gp,hq,fr,es,dt,ghfedc,gu,hv,fw,ex,dy->cpqrstuvwxy', c_mats[i], c_mats[j], c_mats[k], c_mats[l], c_mats[m], vgrid, c_mats[i], c_mats[j], c_mats[k], c_mats[l], c_mats[m], optimize=True)
+            else:
+                raise ValueError("Unsupported n-mode order: %d" % nmode)
+
+            packed = np.stack([_pack_nmode_integral(tensors[x]) for x in range(ncart)], axis=0)
+            if self.nm.mol.doSaveIntsOTF:
+                with h5py.File(intotf_name, "w") as f:
+                    dset = f.create_dataset("dips", data = packed)
+                    dset.attrs["storage"] = NMODE_STORAGE_FORMAT
+            else:
+                ints[:, mode_idx, :] = packed
 
         if self.nm.mol.doSaveIntsOTF:
-            if nmode == 1:
-                ints = np.empty((3, nmodes), dtype=object)
-                if usePyPotDip:
-                    ints = np.empty((4, nmodes), dtype=object)
-                for i in range(nmodes):
-                    intotf_name = "dips1_" + str(i) + ".h5"
-                    with h5py.File(intotf_name, "r") as f:
-                        ints[0, i] = f["dips"][0]
-                        ints[1, i] = f["dips"][1]
-                        ints[2, i] = f["dips"][2]
-                        if usePyPotDip:
-                            ints[3, i] = f["dips"][3]
-            elif nmode == 2:
-                ints = np.empty((3, nmodes, nmodes), dtype=object)
-                if usePyPotDip:
-                    ints = np.empty((4, nmodes, nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        intotf_name = "dips2_" + str(i) + "_" + str(j) + ".h5"
-                        with h5py.File(intotf_name, "r") as f:
-                            ints[0, i, j] = f["dips"][0]
-                            ints[1, i, j] = f["dips"][1]
-                            ints[2, i, j] = f["dips"][2]
-                            if usePyPotDip:
-                                ints[3, i, j] = f["dips"][3]
-            elif nmode == 3:
-                ints = np.empty((3, nmodes, nmodes, nmodes), dtype=object)
-                if usePyPotDip:
-                    ints = np.empty((4, nmodes, nmodes, nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            intotf_name = "dips3_" + str(i) + "_" + str(j) + "_" + str(k) + ".h5"
-                            with h5py.File(intotf_name, "r") as f:
-                                ints[0, i, j, k] = f["dips"][0]
-                                ints[1, i, j, k] = f["dips"][1]
-                                ints[2, i, j, k] = f["dips"][2]
-                                if usePyPotDip:
-                                    ints[3, i, j, k] = f["dips"][3]
-            elif nmode == 4:
-                ints = np.empty((3, nmodes, nmodes, nmodes, nmodes), dtype=object)
-                if usePyPotDip:
-                    ints = np.empty((4, nmodes, nmodes, nmodes, nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            for l in range(k, nmodes):
-                                intotf_name = "dips4_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + ".h5"
-                                with h5py.File(intotf_name, "r") as f:
-                                    ints[0, i, j, k, l] = f["dips"][0]
-                                    ints[1, i, j, k, l] = f["dips"][1]
-                                    ints[2, i, j, k, l] = f["dips"][2]
-                                    if usePyPotDip:
-                                        ints[3, i, j, k, l] = f["dips"][3]
-            elif nmode == 5:
-                ints = np.empty((3, nmodes, nmodes, nmodes, nmodes, nmodes), dtype=object)
-                if usePyPotDip:
-                    ints = np.empty((4, nmodes, nmodes, nmodes, nmodes, nmodes), dtype=object)
-                for i in range(nmodes):
-                    for j in range(i, nmodes):
-                        for k in range(j, nmodes):
-                            for l in range(k, nmodes):
-                                for m in range(l, nmodes):
-                                    intotf_name = "dips5_" + str(i) + "_" + str(j) + "_" + str(k) + "_" + str(l) + "_" + str(m) + ".h5"
-                                    with h5py.File(intotf_name, "r") as f:
-                                        ints[0, i, j, k, l, m] = f["dips"][0]
-                                        ints[1, i, j, k, l, m] = f["dips"][1]
-                                        ints[2, i, j, k, l, m] = f["dips"][2]
-                                        if usePyPotDip:
-                                            ints[3, i, j, k, l, m] = f["dips"][3]
+            for indices in combinations(range(nmodes), nmode):
+                mode_idx = _nmode_mode_index(indices)
+                intotf_name = "dips%d_%s.h5" % (nmode, "_".join(str(m) for m in indices))
+                with h5py.File(intotf_name, "r") as f:
+                    raw = f["dips"][:]
+                    for x in range(ncart):
+                        ints[x, mode_idx] = _detect_and_pack_dataset(raw[x], nmode, npts)
         return ints
 
     def get_inv_inertia_ints(self, nmode, ngridpts=None, optimized=False, ngridpts0=None, onemode_coeff = None):

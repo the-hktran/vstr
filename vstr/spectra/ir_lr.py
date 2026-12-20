@@ -1,5 +1,6 @@
 import numpy as np
 from vstr.cpp_wrappers.vhci_jf.vhci_jf_functions import WaveFunction, FConst, HOFunc, GenerateHamV, GenerateSparseHamV, GenerateSparseHamAnharmV, GenerateSparseHamVOD, VCISparseHamFromVSCF, HeatBath_Sort_FC, SpectralFrequencyPrune, SpectralFrequencyPruneFromVSCF, VCISparseHamNMode, VCISparseHamNModeArray, VCISparseHamNModeFromOM, VCISparseHamDiagonalNModeFromOM, VCISparseHamNModeFromOMArray, DownFoldPT2NModeFromOMArray
+from vstr.nmode.mol import _nmode_mode_count, _nmode_mode_index, _get_nmode_tensor_from_packed
 from vstr.utils.perf_utils import TIMER
 from vstr.spectra.dipole import GetDipoleSurface, MakeDipoleList
 from vstr.utils.linalg_utils import gmres_counter
@@ -177,9 +178,13 @@ def DoSpectralPT2NMode(mIR, w, x, eta = None, eps_pt2 = None):
         eps_pt2 = mIR.eps2
     PTBasis, N_PT = mIR.SpectralScreenBasis(C = x.imag, eps = eps_pt2)
     print("-- PT2 Basis Size:", N_PT)
-    HAI = VCISparseHamNModeFromOM(PTBasis, mIR.mVCI.Basis, mIR.mVCI.Frequencies, mIR.mVCI.mol.V0, mIR.mVCI.mol.onemode_eig, mIR.mVCI.mol.ints[1].tolist(), mIR.mVCI.mol.ints[2].tolist(), False)
+    HAI = VCISparseHamNModeFromOMArray(PTBasis, mIR.mVCI.Basis, mIR.mVCI.Frequencies, mIR.mVCI.mol.V0, mIR.mVCI.mol.onemode_eig, mIR.mVCI.mol.ints[1], mIR.mVCI.mol.ints[2], mIR.mVCI.mol.ints[3], mIR.mVCI.mol.ints[4], False, mIR.mVCI.mol.Order, mIR.K)
     dE_PT2 = 0.0
-    HAA = VCISparseHamDiagonalNModeFromOM(PTBasis, mIR.mVCI.Frequencies, mIR.mVCI.mol.V0, mIR.mVCI.mol.onemode_eig, mIR.mVCI.mol.ints[1].tolist(), mIR.mVCI.mol.ints[2].tolist())
+    nm = mIR.mVCI.mol.Nm
+    k = mIR.mVCI.mol.ngridpts
+    ints2_list = [[_get_nmode_tensor_from_packed(mIR.mVCI.mol.ints[1], 2, (i, j), k).tolist() for j in range(nm)] for i in range(nm)] if mIR.mVCI.mol.Order >= 2 else [[[[[[]]]]]]
+    ints3_list = [[[_get_nmode_tensor_from_packed(mIR.mVCI.mol.ints[2], 3, (i, j, l), k).tolist() for l in range(nm)] for j in range(nm)] for i in range(nm)] if mIR.mVCI.mol.Order >= 3 else [[[[[[[[[]]]]]]]]]
+    HAA = VCISparseHamDiagonalNModeFromOM(PTBasis, mIR.mVCI.Frequencies, mIR.mVCI.mol.V0, mIR.mVCI.mol.onemode_eig, ints2_list, ints3_list)
     for a in range(N_PT):
         dE_PT2 += (np.abs(HAI[a,:] @ x)**2.0) / (w - (HAA[a] - mIR.mVCI.E[0]) + 1.j * eta)
     return dE_PT2
@@ -581,45 +586,25 @@ class LinearResponseIRNMode(LinearResponseIR):
 
         if self.mVCI.HBMethod.upper() == '2MODE':
             self.Sorted2ModeDip = []
+            pair_count = _nmode_mode_count(N, 2)
             for x in range(3):
-                Sorted2ModeDipx = np.zeros((N, N, K, K, K * K, 2), dtype = np.int8)
+                Sorted2ModeDipx = np.zeros((pair_count, K, K, K * K, 2), dtype = np.int32)
                 for i in range(N):
-                    for j in range(N):
+                    for j in range(i + 1, N):
+                        pair_idx = _nmode_mode_index((i, j))
+                        dip_ij = _get_nmode_tensor_from_packed(self.mol.dip_ints[1][x], 2, (i, j), K)
                         for ni in range(K):
                             for nj in range(K):
-                                Sorted = np.argsort(-abs(self.mol.dip_ints[1][x, i, j][ni, nj].reshape(-1)))
+                                Sorted = np.argsort(-abs(dip_ij[ni, nj].reshape(-1)))
                                 Sorted = np.unravel_index(Sorted, (K, K))
-                                Sorted = np.vstack((Sorted[0], Sorted[1]))
-                                Sorted2ModeDipx[i, j, ni, nj] = Sorted.T
-                Sorted2ModeDipx = Sorted2ModeDipx.ravel()
-                self.Sorted2ModeDip.append(Sorted2ModeDipx)
+                                Sorted2ModeDipx[pair_idx, ni, nj] = np.column_stack((Sorted[0], Sorted[1]))
+                self.Sorted2ModeDip.append(np.ascontiguousarray(Sorted2ModeDipx.ravel(), dtype = np.int32))
         else:
             self.Sorted2ModeDip = [None] * 3
 
-        if self.mol.Order >= 1:
-            #self.mol.dip_ints[0] = np.array(self.mol.dip_ints[0].tolist())
-            self.mol.dip_ints[0].resize((3, N * K * K))
-            if self.mol.Order >= 2:
-                #self.mol.dip_ints[1] = np.array(self.mol.dip_ints[1].tolist())
-                self.mol.dip_ints[1].resize((3, N * N * K * K * K * K))
-                if self.mol.Order >= 3:
-                    #self.mol.dip_ints[2] = np.asarray(self.mol.dip_ints[2].tolist())
-                    self.mol.dip_ints[2].resize((3, N * N * N * K * K * K * K * K * K))
-                    if self.mol.Order >= 4:
-                        #self.mol.dip_ints[3] = np.asarray(self.mol.dip_ints[3].tolist())
-                        self.mol.dip_ints[3].resize((3, N * N * N * N * K4 * K4))
-                        if self.mol.Order >= 5:
-                            #self.mol.dip_ints[4] = np.asarray(self.mol.dip_ints[4].tolist())
-                            self.mol.dip_ints[4].resize((3, N * N * N * N * N * K4 * K4 * K * K))
-                        else:
-                            self.mol.dip_ints[4] = [np.array([0.0])] * 3
-                    else:
-                        self.mol.dip_ints[3] = [np.array([0.0])] * 3
-                        self.mol.dip_ints[4] = [np.array([0.0])] * 3
-                else:
-                    self.mol.dip_ints[2] = [np.array([0.0])] * 3
-                    self.mol.dip_ints[3] = [np.array([0.0])] * 3
-                    self.mol.dip_ints[4] = [np.array([0.0])] * 3
+        for order in range(1, 6):
+            if self.mol.Order < order or np.asarray(self.mol.dip_ints[order - 1]).size == 0:
+                self.mol.dip_ints[order - 1] = [np.array([0.0], dtype = float)] * 3
 
         self.GetTransitionDipoleMatrix(IncludeZeroth = False)
         self.DipoleSurfaceList = []

@@ -2,7 +2,13 @@ import numpy as np
 from vstr.utils import init_funcs
 from vstr.utils.perf_utils import TIMER
 from vstr.utils import constants
-from vstr.nmode.mol import _nmode_mode_index, _unpack_nmode_integral
+from vstr.nmode.mol import (
+    _nmode_mode_count,
+    _nmode_mode_index,
+    _get_nmode_tensor_from_packed,
+    _get_nmode_element_from_packed,
+    _unpack_nmode_integral,
+)
 from vstr.cpp_wrappers.vhci_jf.vhci_jf_functions import WaveFunction, FConst, HOFunc # classes from JF's code
 from vstr.cpp_wrappers.vhci_jf.vhci_jf_functions import GenerateHamV, GenerateSparseHamV, GenerateSparseHamVOD, GenerateHamAnharmV, AddStatesHB, AddStatesHBWithMax, AddStatesHBFromVSCF, HeatBath_Sort_FC, DoPT2, DoSPT2, AddStatesHBStoreCoupling, VCISparseHamNMode, VCISparseHamNModeArray, VCISparseHamNModeFromOM, VCISparseHamNModeFromOMArray, ConnectedStatesCIPSI, AddStatesCIPSI, AddStatesHB2Mode, AddStatesHB2ModeArray, VCISparseT
 from functools import reduce
@@ -136,7 +142,11 @@ def ScreenBasis(mVHCI, Ws = None, ints2 = None, ints2sorted = None, C = None, ep
         UniqueBasis = AddStatesHB2ModeArray(mVHCI.Basis, ints2, ints2sorted, C, eps, True, mVHCI.N, mVHCI.K) 
     elif mVHCI.HBMethod.upper() == 'CIPSI':
         ConnectedBasis = ConnectedStatesCIPSI(mVHCI.Basis, mVHCI.MaxQuanta, mVHCI.mol.Order)
-        UniqueBasis = AddStatesCIPSI(mVHCI.Basis, ConnectedBasis, C, mVHCI.E, mVHCI.Frequencies, mVHCI.mol.V0, mVHCI.mol.ints[0], mVHCI.mol.ints[1], mVHCI.mol.ints[2], eps)
+        nm = mVHCI.mol.Nm
+        ints1 = [_get_nmode_tensor_from_packed(mVHCI.mol.ints[0], 1, (i,), mVHCI.mol.ngridpts).tolist() for i in range(nm)]
+        ints2_list = [[_get_nmode_tensor_from_packed(mVHCI.mol.ints[1], 2, (i, j), mVHCI.mol.ngridpts).tolist() for j in range(nm)] for i in range(nm)] if mVHCI.mol.Order >= 2 else [[[[[[]]]]]]
+        ints3_list = [[[_get_nmode_tensor_from_packed(mVHCI.mol.ints[2], 3, (i, j, k), mVHCI.mol.ngridpts).tolist() for k in range(nm)] for j in range(nm)] for i in range(nm)] if mVHCI.mol.Order >= 3 else [[[[[[[[[]]]]]]]]]
+        UniqueBasis = AddStatesCIPSI(mVHCI.Basis, ConnectedBasis, C, mVHCI.E, mVHCI.Frequencies, mVHCI.mol.V0, ints1, ints2_list, ints3_list, eps)
 
     return UniqueBasis, len(UniqueBasis)
 
@@ -214,60 +224,57 @@ def pyCalcDiffModes(B1, B2):
             Diffs.append(i)
     return Diffs
 
-def pyVCISparseHamNMode(Basis1, Basis2, Frequencies, V0, onemode_eig, ints, isDiagonalBlock, MaxNMode):
+def pyVCISparseHamNMode(Basis1, Basis2, Frequencies, V0, onemode_eig, ints, isDiagonalBlock, MaxNMode, ngridpts = None):
     H = sparse.lil_matrix((len(Basis1), len(Basis2))) 
     thr = 1e-12
+    nmodes = Frequencies.shape[0]
+    if ngridpts is None:
+        if getattr(ints[0], "dtype", None) == object:
+            ngridpts = ints[0][0].shape[0]
+        else:
+            ngridpts = int((np.sqrt(1 + 8 * ints[0].shape[-1]) - 1) // 2)
     for i in range(len(Basis1)):
-        ModeOccI = []
-        for m in range(len(Basis1[i].Modes)):
-            ModeOccI.append(Basis1[i].Modes[m].Quanta)
-        jstart = 0
-        if isDiagonalBlock:
-            jstart = i
+        ModeOccI = [Basis1[i].Modes[m].Quanta for m in range(len(Basis1[i].Modes))]
+        jstart = i if isDiagonalBlock else 0
         for j in range(jstart, len(Basis2)):
-            ModeOccJ = []
-            for m in range(len(Basis2[j].Modes)):
-                ModeOccJ.append(Basis2[j].Modes[m].Quanta)
-            DiffModes = pyCalcDiffModes(Basis1[i], Basis2[j])
-            SortedDiffModes = sorted(DiffModes)
+            ModeOccJ = [Basis2[j].Modes[m].Quanta for m in range(len(Basis2[j].Modes))]
+            DiffModes = sorted(pyCalcDiffModes(Basis1[i], Basis2[j]))
             Vij = 0.0
 
             if len(DiffModes) == 0:
                 Vij += V0
                 if MaxNMode >= 1:
-                    for m in range(Frequencies.shape[0]):
+                    for m in range(nmodes):
                         Vij += onemode_eig[m][ModeOccI[m]]
                 if MaxNMode >= 2:
-                    for m in range(Frequencies.shape[0] - 1):
-                        for n in range(m + 1, Frequencies.shape[0]):
-                            Vij += ints[1][m, n][ModeOccI[m], ModeOccI[n], ModeOccJ[m], ModeOccJ[n]]
+                    for m in range(nmodes - 1):
+                        for n in range(m + 1, nmodes):
+                            Vij += _get_nmode_element_from_packed(ints[1], 2, (m, n), (ModeOccI[m], ModeOccI[n]), (ModeOccJ[m], ModeOccJ[n]), ngridpts)
                 if MaxNMode >= 3:
-                    for m in range(Frequencies.shape[0] - 2):
-                        for n in range(m + 1, Frequencies.shape[0] - 1):
-                            for o in range(n + 1, Frequencies.shape[0]):
-                                Vij += ints[2][m, n, o][ModeOccI[m], ModeOccI[n], ModeOccI[o], ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]]
+                    for m in range(nmodes - 2):
+                        for n in range(m + 1, nmodes - 1):
+                            for o in range(n + 1, nmodes):
+                                Vij += _get_nmode_element_from_packed(ints[2], 3, (m, n, o), (ModeOccI[m], ModeOccI[n], ModeOccI[o]), (ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]), ngridpts)
             elif len(DiffModes) == 1:
+                m = DiffModes[0]
                 if MaxNMode >= 2:
-                    for n in range(Frequencies.shape[0]):
+                    for n in range(nmodes):
                         if n != m:
-                            Vij += ints[1][m, n][ModeOccI[m], ModeOccI[n], ModeOccJ[m], ModeOccJ[n]]
+                            Vij += _get_nmode_element_from_packed(ints[1], 2, (m, n), (ModeOccI[m], ModeOccI[n]), (ModeOccJ[m], ModeOccJ[n]), ngridpts)
                             if MaxNMode >= 3:
-                                for o in range(n + 1, Frequencies.shape[0]):
+                                for o in range(n + 1, nmodes):
                                     if o != m and o != n:
-                                        Vij += ints[2][m, n, o][ModeOccI[m], ModeOccI[n], ModeOccI[o], ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]]
+                                        Vij += _get_nmode_element_from_packed(ints[2], 3, (m, n, o), (ModeOccI[m], ModeOccI[n], ModeOccI[o]), (ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]), ngridpts)
             elif len(DiffModes) == 2 and MaxNMode >= 2:
-                Vij += ints[1][SortedDiffModes[0], SortedDiffModes[1]][ModeOccI[SortedDiffModes[0]], ModeOccI[SortedDiffModes[1]], ModeOccJ[SortedDiffModes[0]], ModeOccJ[SortedDiffModes[1]]]
+                m, n = DiffModes
+                Vij += _get_nmode_element_from_packed(ints[1], 2, (m, n), (ModeOccI[m], ModeOccI[n]), (ModeOccJ[m], ModeOccJ[n]), ngridpts)
                 if MaxNMode >= 3:
-                    m = SortedDiffModes[0]
-                    n = SortedDiffModes[1]
-                    for o in range(Frequencies.shape[0]):
+                    for o in range(nmodes):
                         if o != m and o != n:
-                            Vij += ints[2][m, n, o][ModeOccI[m], ModeOccI[n], ModeOccI[o], ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]]
+                            Vij += _get_nmode_element_from_packed(ints[2], 3, (m, n, o), (ModeOccI[m], ModeOccI[n], ModeOccI[o]), (ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]), ngridpts)
             elif len(DiffModes) == 3 and MaxNMode >= 3:
-                m = SortedDiffModes[0]
-                n = SortedDiffModes[1]
-                o = SortedDiffModes[2]
-                Vij += ints[2][m, n, o][ModeOccI[m], ModeOccI[n], ModeOccI[o], ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]]
+                m, n, o = DiffModes
+                Vij += _get_nmode_element_from_packed(ints[2], 3, (m, n, o), (ModeOccI[m], ModeOccI[n], ModeOccI[o]), (ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]), ngridpts)
             if abs(Vij) > thr:
                 if isDiagonalBlock:
                     H[i, j] = Vij
@@ -353,11 +360,7 @@ def SparseDiagonalizeNMode(mVHCI):
 
 
 def _get_two_mode_tensor(mol, i, j):
-    two_mode = mol.ints[1]
-    if getattr(two_mode, "dtype", None) == object:
-        return two_mode[i, j]
-    mode_index = _nmode_mode_index((i, j))
-    return _unpack_nmode_integral(two_mode[mode_index], 2, mol.ngridpts)
+    return _get_nmode_tensor_from_packed(mol.ints[1], 2, (i, j), mol.ngridpts)
 
 def VCISparseHamTCI(Basis1, Basis2, Frequencies, V0, CoreTensors, OffDiagonal, withT = True):
     if withT:
@@ -882,17 +885,19 @@ class NModeVHCI(VHCI):
             self.PotentialListFull = []
 
         if self.HBMethod.upper() == '2MODE':
-            self.Sorted2Mode = np.empty((self.mol.Nm, self.mol.Nm, self.mol.ngridpts, self.mol.ngridpts, self.mol.ngridpts**2, 2), dtype = np.int8)
+            pair_count = _nmode_mode_count(self.mol.Nm, 2)
+            k = self.mol.ngridpts
+            self.Sorted2Mode = np.empty((pair_count, k, k, k * k, 2), dtype = np.int32)
             for i in range(self.mol.Nm):
-                for j in range(self.mol.Nm):
+                for j in range(i + 1, self.mol.Nm):
+                    pair_idx = _nmode_mode_index((i, j))
                     two_mode_tensor = _get_two_mode_tensor(self.mol, i, j)
-                    for ni in range(self.mol.ngridpts):
-                        for nj in range(self.mol.ngridpts):
+                    for ni in range(k):
+                        for nj in range(k):
                             Sorted = np.argsort(-abs(two_mode_tensor[ni, nj].reshape(-1)))
-                            Sorted = np.unravel_index(Sorted, (self.mol.ngridpts, self.mol.ngridpts))
-                            Sorted = np.vstack((Sorted[0], Sorted[1]))
-                            self.Sorted2Mode[i, j, ni, nj] = Sorted.T
-            self.Sorted2Mode = np.array(self.Sorted2Mode.tolist()).ravel()
+                            Sorted = np.unravel_index(Sorted, (k, k))
+                            self.Sorted2Mode[pair_idx, ni, nj] = np.column_stack((Sorted[0], Sorted[1]))
+            self.Sorted2Mode = np.ascontiguousarray(self.Sorted2Mode.ravel(), dtype = np.int32)
 
         if self.SaveToFile or self.ReadFromFile:
             assert(self.CHKFile is not None)
@@ -908,13 +913,10 @@ class NModeVHCI(VHCI):
         N = self.Frequencies.shape[0]
         self.K = K
         self.N = N
-        # Ensure unused integral orders are set to empty arrays
-        if self.mol.Order < 3:
-            self.mol.ints[2] = np.array([0.0])
-        if self.mol.Order < 4:
-            self.mol.ints[3] = np.array([0.0])
-        if self.mol.Order < 5:
-            self.mol.ints[4] = np.array([0.0])
+        # Ensure unused integral orders are set to non-empty placeholder arrays
+        for order in range(1, 6):
+            if self.mol.Order < order or np.asarray(self.mol.ints[order - 1]).size == 0:
+                self.mol.ints[order - 1] = np.array([0.0], dtype=float)
 
         if doVCI:
             self.Timer.start(0)

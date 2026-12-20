@@ -32,7 +32,7 @@ Minimum Geometry (A)  :
     -1.548206    -0.109765    0.000619
     1.354957    0.108095    -0.000500
 
-  Opt + NM              :::        0.019 (100.00%)
+  Opt + NM              :::        0.018 (100.00%)
   1-Mode Ints           :::        0.000 (  0.00%)
   2-Mode Ints           :::        0.000 (  0.00%)
   3-Mode Ints           :::        0.000 (  0.00%)
@@ -43,7 +43,7 @@ Minimum Geometry (A)  :
   3-Mode Dips           :::        0.000 (  0.00%)
   4-Mode Dips           :::        0.000 (  0.00%)
   5-Mode Dips           :::        0.000 (  0.00%)
-  Total                 :::        0.019 (100.00%)
+  Total                 :::        0.018 (100.00%)
 
 ______________________________
 |                            |
@@ -73,34 +73,31 @@ Initial Basis Size: 462
 12979.76404678		w6	0.9654143619160728|000001>
 
 ===== VHCI RESULTS =====
-VHCI Iteration 1 complete with 21503 new configurations and a total of 21965
-The Hamiltonian is 89.22% sparse.
-The Hamiltonian is 94.08% sparse.
-VHCI Iteration 2 complete with 19192 new configurations and a total of 41157
-The Hamiltonian is 96.59% sparse.
-The Hamiltonian is 95.63% sparse.
-VHCI Iteration 3 complete with 2389 new configurations and a total of 43546
-The Hamiltonian is 97.06% sparse.
-The Hamiltonian is 93.40% sparse.
-VHCI Iteration 4 complete with 55 new configurations and a total of 43601
-The Hamiltonian is 97.07% sparse.
-The Hamiltonian is 84.03% sparse.
-9240.24950328			-0.994565668166355|000000>
-10822.30516487		w1	-0.9948078682053901|100000>
-10841.96680447		w2	0.9937594141427996|010000>
-12368.62960040		2w1	-0.9660043788376563|200000>
-12402.76545667		2w2	-0.5005946294777047|110000> + -0.8380504151870715|020000>
-12425.53016216		w1 + w2	-0.8366776922018128|110000> + 0.501556141307995|020000>
-12788.57029942		w3	-0.9672023612674969|001000>
-12892.34931422		w4	-0.9710482220036727|000100>
-12959.13472989		w5	0.9767601509879246|000010>
-12975.26411285		w6	-0.964346140174584|000001>
+VHCI Iteration 1 complete with 1653 new configurations and a total of 2115
+The Hamiltonian is 75.91% sparse.
+The Hamiltonian is 82.07% sparse.
+VHCI Iteration 2 complete with 190 new configurations and a total of 2305
+The Hamiltonian is 85.11% sparse.
+The Hamiltonian is 81.96% sparse.
+VHCI Iteration 3 complete with 9 new configurations and a total of 2314
+The Hamiltonian is 86.69% sparse.
+The Hamiltonian is 79.01% sparse.
+9240.25029995			0.9945658085997888|000000>
+10822.31994833		w1	-0.9948098003507831|100000>
+10841.98137663		w2	0.9937615289393538|010000>
+12368.67669636		2w1	-0.965995483326599|200000>
+12402.85140913		2w2	-0.5003998938114526|110000> + -0.8381773883272804|020000>
+12425.57548567		w1 + w2	0.8367807245412971|110000> + -0.5013922015406986|020000>
+12788.58497735		w3	-0.9672045793611543|001000>
+12892.36453861		w4	0.9710519617656472|000100>
+12959.14823099		w5	0.976767540733961|000010>
+12975.29533757		w6	0.9643549791735816|000001>
 
-  Diagonalize           :::      145.786 ( 54.09%)
-  Form Hamiltonian      :::      118.214 ( 43.86%)
-  Screen Basis          :::        5.549 (  2.06%)
+  Diagonalize           :::        1.162 ( 53.90%)
+  Form Hamiltonian      :::        0.694 ( 32.19%)
+  Screen Basis          :::        0.300 ( 13.91%)
   PT2 correction        :::        0.000 (  0.00%)
   SPT2 correction       :::        0.000 (  0.00%)
   SSPT2 correction      :::        0.000 (  0.00%)
-  Total                 :::      269.548 (100.00%)
+  Total                 :::        2.157 (100.00%)
 
