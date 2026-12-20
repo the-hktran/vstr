@@ -32,4 +32,5 @@ if __name__ == "__main__":
     mol.kernel(x0=x0)
 
     mvhci = NModeVHCI(mol, NStates = 10)
+    mvhci.eps1 = 1
     mvhci.kernel()

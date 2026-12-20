@@ -26,6 +26,7 @@ if __name__ == "__main__":
     mol = Molecule(potential_cart, natoms, mass, Order = 3, ngridpts=8, atom_label=atom_label)
     mol.IntsFile = "./ints.h5"
     mol.doSaveIntsOTF = True
+    mol.LowFrequencyCutoff = 1200
 
     mol.kernel(x0=x0)
     mol.SaveIntegrals()

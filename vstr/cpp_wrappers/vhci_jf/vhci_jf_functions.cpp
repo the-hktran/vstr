@@ -5290,10 +5290,6 @@ SpMat VCISparseHamNModeFromOMArray(std::vector<WaveFunction> &BasisSet1, std::ve
     {
         return PackedIntegralIndex<5>({m, n, o, p, q}, {mi, ni, oi, pi, qi}, {mj, nj, oj, pj, qj}, MaxQ);
     };
-    for (int i = 0; i < 20; i++)
-    {
-        std::cout << ThreeModePotential[5 * 378 + i] << std::endl;
-    }
 
     double thr = 1e-4;
     #pragma omp parallel for
@@ -5330,10 +5326,6 @@ SpMat VCISparseHamNModeFromOMArray(std::vector<WaveFunction> &BasisSet1, std::ve
                         {
                             long unsigned int idx = Idx2(m, n, ModeOccI[m], ModeOccI[n], ModeOccJ[m], ModeOccJ[n]);
                             Vij += TwoModePotential[idx];
-                            if (i == 1 && j == 1)
-                            {
-                                cout << "Mode pair (" << m << ", " << n << ") | Occupation I: (" << ModeOccI[m] << ", " << ModeOccI[n] << ") | Occupation J: (" << ModeOccJ[m] << ", " << ModeOccJ[n] << ") | Two-mode potential: " << TwoModePotential[idx] << endl;
-                            }
                         }
                     }
                 }
@@ -5347,10 +5339,6 @@ SpMat VCISparseHamNModeFromOMArray(std::vector<WaveFunction> &BasisSet1, std::ve
                             {
                                 long unsigned int idx = Idx3(m, n, o, ModeOccI[m], ModeOccI[n], ModeOccI[o], ModeOccJ[m], ModeOccJ[n], ModeOccJ[o]);
                                 Vij += ThreeModePotential[idx];
-                                if (i == 1 && j == 1)
-                                {
-                                    cout << "Mode triplet (" << m << ", " << n << ", " << o << ") | Occupation I: (" << ModeOccI[m] << ", " << ModeOccI[n] << ", " << ModeOccI[o] << ") | Occupation J: (" << ModeOccJ[m] << ", " << ModeOccJ[n] << ", " << ModeOccJ[o] << ") | idx: " << idx << " | Three-mode potential: " << ThreeModePotential[idx] << endl;
-                                }
                             }
                         }
                     }
